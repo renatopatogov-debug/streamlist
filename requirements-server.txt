@@ -7,7 +7,7 @@
 # e derruba o `pip install` inteiro — motivo comum de "não sobe no servidor".
 
 fastapi>=0.110
-uvicorn>=0.29
+uvicorn[standard]>=0.29
 # OBRIGATÓRIO: /api/uploads usa UploadFile/File. Sem ele o FastAPI não sobe:
 # "Form data requires python-multipart to be installed".
 python-multipart>=0.0.9

@@ -1,9 +1,12 @@
 // StremMusic Service Worker (PWA Shell Cache)
-const CACHE_NAME = 'stremmusic-shell-v5';
+const CACHE_NAME = 'stremmusic-shell-v22';
 const SHELL_ASSETS = [
   '/',
   '/static/app.css',
   '/static/app.js',
+  '/static/audio_pro.js',
+  '/static/ws_remote.js',
+  '/static/discover.js',
   '/manifest.webmanifest',
   '/icon-192.png',
   '/icon-512.png',
@@ -47,6 +50,7 @@ self.addEventListener('fetch', event => {
   // SEMPRE bypass total do Service Worker para permitir streaming HTTP 206 nativo
   // e nunca armazenar o painel administrativo no cache do app.
   if (
+    url.pathname.startsWith('/ws') ||
     url.pathname.startsWith('/api/stream') ||
     url.pathname.startsWith('/api/local') ||
     url.pathname.startsWith('/downloads') ||

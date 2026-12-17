@@ -1004,6 +1004,807 @@ def _run():
           and "manifest.webmanifest" in dockerfile_txt
           and "USER stremmusic" in dockerfile_txt)
 
+    print("\n16) player pro: estatísticas locais, equalizador, crossfade e sleep timer (pacote 1)")
+    tc.delete("/api/history")
+    r_st_empty = tc.get("/api/stats")
+    st_empty = r_st_empty.json() if r_st_empty.status_code == 200 else {}
+    check("GET /api/stats vazio responde 200 com contadores zerados",
+          r_st_empty.status_code == 200
+          and st_empty.get("total_plays") == 0
+          and st_empty.get("unique_tracks") == 0
+          and st_empty.get("top_tracks") == []
+          and st_empty.get("top_artists") == [])
+
+    # Registra múltiplas reproduções para 2 faixas e 1 favorita
+    for _ in range(3):
+        tc.post("/api/history/dQw4w9WgXcQ?title=Never%20Gonna&artist=Rick%20Astley&thumbnail=https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg")
+    tc.post("/api/history/3JZ_D3ELwOQ?title=See%20You%20Again&artist=Wiz%20Khalifa&thumbnail=https://i.ytimg.com/vi/3JZ_D3ELwOQ/mqdefault.jpg")
+    tc.post("/api/favorites/dQw4w9WgXcQ?title=Never%20Gonna&artist=Rick%20Astley")
+
+    r_st = tc.get("/api/stats")
+    st_d = r_st.json() if r_st.status_code == 200 else {}
+    check("GET /api/stats agrega play_count, top_tracks, top_artists e favoritas corretamente",
+          r_st.status_code == 200
+          and st_d.get("total_plays") == 4
+          and st_d.get("unique_tracks") == 2
+          and st_d.get("unique_artists") == 2
+          and st_d.get("favorites_count") >= 1
+          and len(st_d.get("top_tracks", [])) == 2
+          and st_d["top_tracks"][0]["videoId"] == "dQw4w9WgXcQ"
+          and st_d["top_tracks"][0]["plays"] == 3
+          and st_d["top_artists"][0]["artist"] == "Rick Astley"
+          and st_d["top_artists"][0]["plays"] == 3)
+
+    # Garante isolamento de estatísticas entre perfis
+    tc.post("/painel/users", data={"name": "Visitante Stats"}, follow_redirects=False)
+    with sqlite3.connect(A.DB) as db:
+        db.row_factory = sqlite3.Row
+        u_vis = db.execute("SELECT id, token FROM users WHERE name = ?", ("Visitante Stats",)).fetchone()
+    try:
+        vis_client = TestClient(A.app, client=("192.168.1.99", 54321))
+        r_st_vis = vis_client.get(f"/api/stats?sk={u_vis['token']}") if u_vis else None
+        check("GET /api/stats isola histórico/contagens entre perfis diferentes",
+              r_st_vis is not None and r_st_vis.status_code == 200
+              and r_st_vis.json().get("total_plays") == 0
+              and r_st_vis.json().get("top_tracks") == [])
+    finally:
+        if u_vis:
+            tc.post(f"/painel/users/{u_vis['id']}/delete", follow_redirects=False)
+        tc.delete("/api/favorites/dQw4w9WgXcQ")
+
+    idx_html = tc.get("/").text
+    app_js = tc.get("/static/app.js").text + "\n" + tc.get("/static/audio_pro.js").text
+    app_css = tc.get("/static/app.css").text
+    check("UI expõe Equalizador 5 bandas, Normalizador, Crossfade A/B, Sleep Timer e Card Resumo",
+          'id="btn-eq"' in idx_html
+          and 'id="eq-modal"' in idx_html
+          and 'id="audio-b"' in idx_html
+          and 'id="btn-sleep"' in idx_html
+          and 'id="sleep-modal"' in idx_html
+          and "createBiquadFilter" in app_js
+          and "createDynamicsCompressor" in app_js
+          and "sm-eq-preset" in app_js
+          and "sm-eq-gains" in app_js
+          and "sm-norm" in app_js
+          and "sm-crossfade" in app_js
+          and "renderStatsCard" in app_js
+          and ".stats-card" in app_css)
+    tc.delete("/api/history")
+
+    print("\n17) websocket remote (PC ↔ celular) e progresso ao vivo (pacote 2)")
+    from starlette.websockets import WebSocketDisconnect as StarletteWSDisconnect
+
+    # 1. Bloqueio 4403 quando fechadura ligada e IP LAN sem chave
+    prev_lock_ws = A.SETTINGS.get("pairing_required")
+    try:
+        A.SETTINGS["pairing_required"] = True
+        lan_ws_client = TestClient(A.app, client=("192.168.1.77", 54321))
+        blocked_4403 = False
+        try:
+            with lan_ws_client.websocket_connect("/ws") as ws_unauth:
+                ws_unauth.receive_json()
+        except StarletteWSDisconnect as wse:
+            blocked_4403 = (wse.code == 4403)
+        except Exception:
+            blocked_4403 = True
+        check("/ws bloqueia IP externo não pareado com código 4403 quando fechadura ativa", blocked_4403)
+    finally:
+        A.SETTINGS["pairing_required"] = prev_lock_ws
+
+    # 2. Dois clientes do mesmo usuário trocam state, cmd e recebem job_progress; outro usuário fica isolado
+    tc.post("/painel/users", data={"name": "Outro Perfil WS"}, follow_redirects=False)
+    with sqlite3.connect(A.DB) as db:
+        db.row_factory = sqlite3.Row
+        u_other = db.execute("SELECT id, token FROM users WHERE name = ?", ("Outro Perfil WS",)).fetchone()
+    try:
+        other_client = TestClient(A.app, client=("192.168.1.88", 54321))
+        with tc.websocket_connect("/ws") as ws_pc, \
+             tc.websocket_connect("/ws") as ws_cel, \
+             other_client.websocket_connect(f"/ws?sk={u_other['token']}") as ws_other:
+
+            w_pc = ws_pc.receive_json()
+            w_cel = ws_cel.receive_json()
+            w_other = ws_other.receive_json()
+
+            # ws_pc recebe notificação devices quando ws_cel entra na mesma sala
+            dev_msg_pc = ws_pc.receive_json()
+
+            check("/ws autentica perfis, atribui clientId distinto e lista dispositivos da mesma sala",
+                  w_pc["type"] == "welcome" and w_cel["type"] == "welcome"
+                  and w_pc["clientId"] != w_cel["clientId"]
+                  and w_pc["userId"] == 1 and w_other["userId"] == u_other["id"]
+                  and len(w_cel.get("devices", [])) == 2
+                  and len(dev_msg_pc.get("devices", [])) == 2)
+
+            # PC envia estado de reprodução -> Celular recebe state
+            ws_pc.send_json({
+                "type": "state",
+                "track": {"videoId": "dQw4w9WgXcQ", "title": "Never Gonna", "artist": "Rick Astley"},
+                "paused": False,
+                "currentTime": 42.5,
+                "duration": 212.0,
+                "volume": 0.75,
+            })
+            st_on_cel = ws_cel.receive_json()
+            # Como a faixa mudou de None -> dQw4w9WgXcQ, também chega devices atualizado
+            _ = ws_cel.receive_json()
+            _ = ws_pc.receive_json()
+
+            check("/ws retransmite state em tempo real entre dispositivos do mesmo perfil",
+                  st_on_cel.get("type") == "state"
+                  and st_on_cel["state"]["track"]["videoId"] == "dQw4w9WgXcQ"
+                  and st_on_cel["state"]["currentTime"] == 42.5)
+
+            # Celular envia comando remoto para o PC -> PC recebe cmd
+            ws_cel.send_json({
+                "type": "cmd",
+                "targetId": w_pc["clientId"],
+                "action": "volume",
+                "value": 0.5,
+            })
+            cmd_on_pc = ws_pc.receive_json()
+            check("/ws encaminha comandos remotos (cmd) para o dispositivo alvo",
+                  cmd_on_pc.get("type") == "cmd"
+                  and cmd_on_pc.get("action") == "volume"
+                  and cmd_on_pc.get("value") == 0.5)
+
+            # Tentativa do Outro Perfil WS controlar o PC do Admin deve ser ignorada
+            ws_other.send_json({
+                "type": "cmd",
+                "targetId": w_pc["clientId"],
+                "action": "pause",
+            })
+            ws_pc.send_json({"type": "ping"})
+            pong_pc = ws_pc.receive_json()
+            check("/ws isola salas por user_id (outro perfil NÃO injeta cmd nem recebe state do admin)",
+                  pong_pc.get("type") == "pong")
+
+            # Emissão de job_progress thread-safe chega ao dono (user_id=1) e não ao outro perfil
+            fake_job = {
+                "id": "jobws12345", "user_id": 1, "status": "baixando…",
+                "total": 10, "done": 4, "failed": 0, "current": "4/10 · Teste",
+                "folder": "playlists/Teste", "errors": []
+            }
+            A._ws_emit_job(fake_job)
+            jp_pc = ws_pc.receive_json()
+            jp_cel = ws_cel.receive_json()
+            ws_other.send_json({"type": "ping"})
+            pong_other = ws_other.receive_json()
+            check("_ws_emit_job entrega job_progress ao vivo apenas aos clientes do dono do job",
+                  jp_pc.get("type") == "job_progress"
+                  and jp_pc["job"]["id"] == "jobws12345"
+                  and jp_pc["job"]["done"] == 4
+                  and jp_cel.get("type") == "job_progress"
+                  and pong_other.get("type") == "pong")
+    finally:
+        if u_other:
+            tc.post(f"/painel/users/{u_other['id']}/delete", follow_redirects=False)
+
+    idx_html2 = tc.get("/").text
+    app_js2 = tc.get("/static/app.js").text + "\n" + tc.get("/static/ws_remote.js").text
+    sw_js2 = tc.get("/sw.js").text
+    check("UI e Service Worker expõem #btn-remote, #remote-modal, initWsRemote e bypass de /ws",
+          'id="btn-remote"' in idx_html2
+          and 'id="remote-modal"' in idx_html2
+          and "initWsRemote" in app_js2
+          and "url.pathname.startsWith('/ws')" in sw_js2)
+
+    print("\n18) modularização segura do backend e frontend (pacote 3)")
+    import lyrics_service
+    import metadata_service
+    import painel_ui
+
+    check("módulos lyrics_service, metadata_service e painel_ui importam e mantêm bindings em app",
+          hasattr(lyrics_service, "LyricsResolver")
+          and hasattr(metadata_service, "dl_art")
+          and hasattr(painel_ui, "render_painel_html")
+          and A._dl_art is metadata_service.dl_art
+          and A._qr_svg is painel_ui.qr_svg)
+
+    r_apro = tc.get("/static/audio_pro.js")
+    r_wsrem = tc.get("/static/ws_remote.js")
+    check("GET /static/audio_pro.js e /static/ws_remote.js respondem 200 como JavaScript",
+          r_apro.status_code == 200 and "javascript" in (r_apro.headers.get("content-type") or "")
+          and r_wsrem.status_code == 200 and "javascript" in (r_wsrem.headers.get("content-type") or ""))
+
+    dockerfile_p3 = (A.BASE / "deploy" / "Dockerfile").read_text(encoding="utf-8")
+    check("sw.js e Dockerfile incluem os novos módulos JS e Python",
+          "/static/audio_pro.js" in sw_js2
+          and "/static/ws_remote.js" in sw_js2
+          and "/static/audio_pro.js" in idx_html2
+          and "/static/ws_remote.js" in idx_html2
+          and "lyrics_service.py" in dockerfile_p3
+          and "metadata_service.py" in dockerfile_p3
+          and "painel_ui.py" in dockerfile_p3)
+
+    idx_ux = tc.get("/").text
+    css_ux = tc.get("/static/app.css").text
+    js_ux = tc.get("/static/app.js").text
+    check("novo design opcional Aurora Glass, --border corrigido e melhorias de UX presentes",
+          'id="btn-theme"' in idx_ux
+          and "th === 'aurora'" in idx_ux
+          and 'html[data-theme="aurora"]' in css_ux
+          and ".header-right > :not(#btn-remote):not(#net-chip) { display: none !important; }" in css_ux
+          and "--border:" in css_ux
+          and "cycleTheme" in js_ux
+          and "top-hit-card" in js_ux
+          and "syncPlayerFavBtn" in js_ux
+          and 'id="btn-set-remote"' in js_ux)
+
+    print("\n19) podcasts, rádios ao vivo, equal-power crossfade e ouvir juntos (opentune)")
+    import discover_service
+
+    # 1. Crossfade Equal-Power
+    apro_txt = tc.get("/static/audio_pro.js").text
+    check("crossfade A/B usa curva equal-power (Math.cos / Math.sin)",
+          "Math.cos(p * Math.PI * 0.5)" in apro_txt and "Math.sin(p * Math.PI * 0.5)" in apro_txt)
+
+    # 2. Podcasts: busca, detalhe, inscrições e progresso por episódio (mockando yt)
+    orig_yt_search = A.yt.search
+    orig_yt_pod = A.yt.get_podcast
+    try:
+        def _fake_pod_search(q, filter=None, limit=20, **kw):
+            if filter == "podcasts":
+                return [{"browseId": "MPSPPodTest01", "title": "Tech Cast", "author": [{"name": "Dev Host"}], "thumbnails": [{"url": "https://example.com/pod.jpg"}]}]
+            return [{"videoId": "EpTest00001", "title": "Episódio 1", "duration": "45:10", "podcast": {"id": "MPSPPodTest01", "name": "Tech Cast"}, "thumbnails": [{"url": "https://example.com/ep.jpg"}]}]
+        A.yt.search = _fake_pod_search
+        A.yt.get_podcast = lambda bid: {
+            "title": "Tech Cast", "author": {"name": "Dev Host"}, "description": "Sobre tecnologia",
+            "thumbnails": [{"url": "https://example.com/pod.jpg"}],
+            "episodes": [{"videoId": "EpTest00001", "title": "Episódio 1", "duration": "45:10", "date": "2026-11-01"}],
+        }
+        r_ps = tc.get("/api/podcasts/search?q=tech")
+        r_pd = tc.get("/api/podcasts/show/MPSPPodTest01")
+        check("GET /api/podcasts/search e /show retornam programas e episódios",
+              r_ps.status_code == 200 and len(r_ps.json().get("shows", [])) == 1 and len(r_ps.json().get("episodes", [])) == 1
+              and r_pd.status_code == 200 and r_pd.json().get("title") == "Tech Cast" and len(r_pd.json().get("episodes", [])) == 1)
+    finally:
+        A.yt.search = orig_yt_search
+        A.yt.get_podcast = orig_yt_pod
+
+    tc.post("/api/podcasts/subs", json={"browseId": "MPSPPodTest01", "title": "Tech Cast", "author": "Dev Host", "thumbnail": ""})
+    subs_l = tc.get("/api/podcasts/subs").json()
+    tc.post("/api/podcasts/progress/EpTest00001", json={"title": "Episódio 1", "artist": "Tech Cast", "position": 420.5, "duration": 2710.0, "completed": False})
+    prog_l = tc.get("/api/podcasts/progress").json()
+    tc.delete("/api/podcasts/subs/MPSPPodTest01")
+    check("Podcasts: inscrições e progresso de episódio salvam corretamente no SQLite",
+          any(s.get("browse_id") == "MPSPPodTest01" for s in subs_l)
+          and any(p.get("videoId") == "EpTest00001" and abs(p.get("position", 0) - 420.5) < 0.1 and not p.get("completed") for p in prog_l))
+
+    # 3. Rádios Ao Vivo: busca mockada, favoritas e bloqueio SSRF no proxy
+    orig_ds_get = discover_service.requests.get
+    class _FakeRbResp:
+        ok = True
+        def json(self):
+            return [{"stationuuid": "rad-uuid-1", "name": "Rádio Teste FM", "countrycode": "BR", "tags": "rock", "bitrate": 128, "codec": "MP3", "favicon": "", "url_resolved": "https://1.1.1.1/stream.mp3"}]
+    try:
+        discover_service.requests.get = lambda *a, **kw: _FakeRbResp()
+        r_rs = tc.get("/api/radios/search?q=teste&country=BR")
+        check("GET /api/radios/search retorna estações públicas seguras",
+              r_rs.status_code == 200 and len(r_rs.json()) == 1 and r_rs.json()[0]["stationuuid"] == "rad-uuid-1")
+    finally:
+        discover_service.requests.get = orig_ds_get
+
+    tc.post("/api/radios/favs", json={"stationuuid": "rad-uuid-1", "name": "Rádio Teste FM", "streamUrl": "https://1.1.1.1/stream.mp3", "bitrate": 128})
+    r_rf = tc.get("/api/radios/favs").json()
+    tc.delete("/api/radios/favs/rad-uuid-1")
+    r_ssrf_rad = tc.get("/api/radios/stream?url=http://127.0.0.1:8787/secret")
+    check("Rádios: favoritas salvam no SQLite e /api/radios/stream bloqueia SSRF para 127.0.0.1 (400)",
+          any(x.get("stationuuid") == "rad-uuid-1" for x in r_rf)
+          and r_ssrf_rad.status_code == 400)
+
+    # 4. Ouvir Juntos (Listen Together) sobre WebSocket entre 2 perfis
+    tc.post("/painel/users", data={"name": "Amigo Sala"}, follow_redirects=False)
+    with sqlite3.connect(A.DB) as db:
+        db.row_factory = sqlite3.Row
+        u_lt = db.execute("SELECT id, token FROM users WHERE name = ?", ("Amigo Sala",)).fetchone()
+    try:
+        lt_guest_client = TestClient(A.app, client=("192.168.1.66", 54321))
+        with tc.websocket_connect("/ws") as ws_host, \
+             lt_guest_client.websocket_connect(f"/ws?sk={u_lt['token']}") as ws_guest:
+            _ = ws_host.receive_json()  # welcome
+            _ = ws_guest.receive_json()  # welcome
+
+            ws_host.send_json({"type": "lt_create"})
+            rm_created = ws_host.receive_json()
+            room_code = (rm_created.get("room") or {}).get("code")
+
+            ws_guest.send_json({"type": "lt_join", "code": room_code})
+            rm_guest = ws_guest.receive_json()
+            rm_host_upd = ws_host.receive_json()
+
+            ws_host.send_json({
+                "type": "lt_sync",
+                "track": {"videoId": "dQw4w9WgXcQ", "title": "Together Song", "artist": "Rick"},
+                "paused": False,
+                "currentTime": 25.0,
+            })
+            lt_st = ws_guest.receive_json()
+
+            ws_guest.send_json({"type": "lt_chat", "text": "Som massa!"})
+            chat_h = ws_host.receive_json()
+            chat_g = ws_guest.receive_json()
+
+            check("Ouvir Juntos (/ws): criar sala, entrar por código, sincronizar faixa e chat",
+                  rm_created.get("type") == "lt_room" and bool(room_code)
+                  and len((rm_guest.get("room") or {}).get("members", [])) == 2
+                  and len((rm_host_upd.get("room") or {}).get("members", [])) == 2
+                  and lt_st.get("type") == "lt_state" and lt_st["state"]["track"]["videoId"] == "dQw4w9WgXcQ"
+                  and chat_h.get("type") == "lt_chat" and chat_h.get("text") == "Som massa!"
+                  and chat_g.get("type") == "lt_chat")
+    finally:
+        if u_lt:
+            tc.post(f"/painel/users/{u_lt['id']}/delete", follow_redirects=False)
+
+    # 5. Assets estáticos e Dockerfile
+    r_disc_js = tc.get("/static/discover.js")
+    idx_lt = tc.get("/").text
+    sw_lt = tc.get("/sw.js").text
+    df_lt = (A.BASE / "deploy" / "Dockerfile").read_text(encoding="utf-8")
+    check("UI, SW e Dockerfile expõem Podcasts, Rádios, Ouvir Juntos e discover_service",
+          r_disc_js.status_code == 200
+          and 'data-tab="podcasts"' in idx_lt
+          and 'data-tab="radios"' in idx_lt
+          and 'id="btn-speed"' in idx_lt
+          and 'id="lt-create"' in idx_lt
+          and "/static/discover.js" in sw_lt
+          and "discover_service.py" in df_lt)
+
+    # ── 20) modo hi-fi / tidal flac com fallback youtube e troca de cache ─────────
+    print("\n20) modo hi-fi / tidal flac com fallback youtube e troca de cache")
+    import base64
+    import json
+    import hifi_service
+
+    # 1. Validação de configurações Hi-Fi
+    r_bad_hifi = tc.post("/api/settings", json={"hifi_api_url": "javascript:alert(1)"})
+    r_bad_hq = tc.post("/api/settings", json={"hifi_quality": "INVALID"})
+    check("POST /api/settings rejeita hifi_api_url/hifi_quality inválidos (400)",
+          r_bad_hifi.status_code == 400 and r_bad_hq.status_code == 400)
+
+    r_ok_hifi = tc.post("/api/settings", json={
+        "hifi_enabled": True,
+        "hifi_api_url": "https://hifi-mock.example.com/",
+        "hifi_quality": "HI_RES_LOSSLESS",
+    })
+    check("POST /api/settings grava hifi_enabled, hifi_api_url (sem barra final) e hifi_quality",
+          r_ok_hifi.status_code == 200
+          and A.SETTINGS.get("hifi_enabled") is True
+          and A.SETTINGS.get("hifi_api_url") == "https://hifi-mock.example.com"
+          and A.SETTINGS.get("hifi_quality") == "HI_RES_LOSSLESS")
+
+    # 2. Decodificação de manifestos BTS JSON e DASH MPD XML
+    bts_b64 = base64.b64encode(json.dumps({
+        "mimeType": "audio/flac",
+        "urls": ["https://cdn.tidal.mock/track.flac"],
+    }).encode("utf-8")).decode("ascii")
+    mpd_b64 = base64.b64encode(b"<MPD><Period><AdaptationSet/></Period></MPD>").decode("ascii")
+    dec_bts = hifi_service._decode_manifest_payload({
+        "manifestMimeType": "application/vnd.tidal.bts",
+        "manifest": bts_b64,
+    })
+    dec_dash = hifi_service._decode_manifest_payload({
+        "manifestMimeType": "application/dash+xml",
+        "manifest": mpd_b64,
+    })
+    check("hifi_service decodifica manifestos BTS JSON e DASH MPD base64",
+          dec_bts is not None and dec_bts["kind"] == "direct"
+          and dec_dash is not None and dec_dash["kind"] == "dash"
+          and "<MPD>" in dec_dash["mpd_xml"])
+
+    # 3. Fluxo completo: cache YouTube preservado na falha e substituído no sucesso Tidal
+    hf_vid = "HiFiTest001"
+    A._cache_delete(hf_vid)
+    yt_tmp = A.CACHE_DIR / f"{hf_vid}.yt.part"
+    yt_bytes = b"YT_MP4_FAKE_" * 2048
+    yt_tmp.write_bytes(yt_bytes)
+    A._cache_promote(hf_vid, yt_tmp, len(yt_bytes), "audio/mp4",
+                     title="Test HiFi Song", artist="Test Band", client="mweb")
+
+    orig_search = hifi_service.search_tidal_track
+    orig_manifest = hifi_service.fetch_tidal_manifest
+    orig_dl = hifi_service.download_hifi_to_file
+    try:
+        # 3a) Falha no Tidal -> mantém cache do YouTube intacto e retorna fallback=youtube
+        hifi_service.search_tidal_track = lambda *a, **kw: None
+        r_hf_fail = tc.post(f"/api/hifi/upgrade/{hf_vid}", json={"title": "Test HiFi Song", "artist": "Test Band"})
+        meta_after_fail = A._cache_lookup(hf_vid)
+        check("Hi-Fi falhando mantém cache do YouTube intacto e retorna fallback=youtube",
+              r_hf_fail.status_code == 200
+              and r_hf_fail.json().get("ok") is False
+              and r_hf_fail.json().get("fallback") == "youtube"
+              and meta_after_fail is not None
+              and meta_after_fail.get("client") == "mweb")
+
+        # 3b) Sucesso no Tidal -> apaga cache do YouTube e promove FLAC do Tidal
+        hifi_service.search_tidal_track = lambda *a, **kw: {
+            "id": 998877, "title": "Test HiFi Song", "artist": "Test Band", "audioQuality": "LOSSLESS"
+        }
+        hifi_service.fetch_tidal_manifest = lambda *a, **kw: {"kind": "dash", "mpd_xml": "<MPD/>", "mime": "audio/flac"}
+        def _fake_hifi_dl(manifest_info, dest_part, **kw):
+            dest_part.write_bytes(b"fLaC" + (b"\x00" * 32768))
+            return (True, "audio/flac")
+        hifi_service.download_hifi_to_file = _fake_hifi_dl
+
+        r_hf_ok = tc.post(f"/api/hifi/upgrade/{hf_vid}", json={"title": "Test HiFi Song", "artist": "Test Band"})
+        meta_after_ok = A._cache_lookup(hf_vid)
+        r_hf_stream = tc.get(f"/api/stream/{hf_vid}")
+        check("Hi-Fi com sucesso exclui cache YouTube, salva FLAC do Tidal e serve audio/flac",
+              r_hf_ok.status_code == 200
+              and r_hf_ok.json().get("upgraded") is True
+              and meta_after_ok is not None
+              and meta_after_ok.get("client") == "tidal-hifi"
+              and meta_after_ok.get("content_type") == "audio/flac"
+              and r_hf_stream.status_code == 200
+              and "audio/flac" in r_hf_stream.headers.get("content-type", ""))
+    finally:
+        hifi_service.search_tidal_track = orig_search
+        hifi_service.fetch_tidal_manifest = orig_manifest
+        hifi_service.download_hifi_to_file = orig_dl
+        A._cache_delete(hf_vid)
+        tc.post("/api/settings", json={"hifi_enabled": False, "hifi_api_url": "", "hifi_quality": "LOSSLESS"})
+
+    # 4. UI e Dockerfile expõem Hi-Fi
+    app_js_hf = tc.get("/static/app.js").text
+    check("UI e Dockerfile expõem Modo Hi-Fi, /api/hifi/upgrade/ e hifi_service.py",
+          "set-hifi-enabled" in app_js_hf
+          and "/api/hifi/upgrade/" in app_js_hf
+          and "hifi_service.py" in df_lt)
+
+    # ── 21) auditoria UI/UX (acessibilidade, contraste, aurora, confirm in-app) ─
+    print("\n21) auditoria UI/UX (acessibilidade, contraste, aurora, confirm in-app)")
+    import re
+    idx_ux = tc.get("/").text
+    css_ux = tc.get("/static/app.css").text
+    disc_js_ux = tc.get("/static/discover.js").text
+    apro_js_ux = tc.get("/static/audio_pro.js").text
+    ws_js_ux = tc.get("/static/ws_remote.js").text
+
+    btn_tags = re.findall(r"<button\b[^>]*>", idx_ux)
+    title_without_aria = [
+        b for b in btn_tags
+        if "aria-label=" not in b and "title=" in b and 'id="rem-takeover"' not in b
+    ]
+    check("Passo 1: botões só-ícone têm aria-label e modais usam aria-modal + focus trap",
+          len(title_without_aria) == 0
+          and idx_ux.count('aria-modal="true"') >= 10
+          and "openModalEl" in app_js_hf and "closeModalEl" in app_js_hf)
+
+    check("Passo 2: tokens WCAG AA (--dim/--accent-btn-bg) e alvos mínimos no mobile/fullscreen",
+          "--dim: #94949e" in css_ux
+          and "--dim: #8896ab" in css_ux
+          and "--dim: #9c8f7e" in css_ux
+          and "--accent-btn-bg: #d11f42" in css_ux
+          and "#play-btn { width: 42px; height: 42px;" in css_ux
+          and "#player .pc-btn { width: 44px; height: 44px;" in css_ux)
+
+    check("Passo 3: reduced-transparency, high-contrast, Tab Bar 4 abas e header Aurora arredondado",
+          "@media (prefers-reduced-transparency: reduce)" in css_ux
+          and "@media (prefers-contrast: more)" in css_ux
+          and 'nav button[data-tab="podcasts"]' in css_ux
+          and 'nav button[data-tab="radios"]' in css_ux
+          and 'html[data-theme="aurora"] header' in css_ux
+          and "border-radius: 20px;" in css_ux)
+
+    small_px = [
+        f"{i}:{l.strip()}"
+        for i, l in enumerate(css_ux.splitlines(), 1)
+        if any(float(x) < 11 for x in re.findall(r"font-size:\s*([\d.]+)px", l))
+    ]
+    check("Passo 4: sem vidro-sobre-vidro no Aurora, body em rem e 0 fontes < 11px",
+          'html[data-theme="aurora"] .modal-ov' in css_ux
+          and "font-size: 0.875rem;" in css_ux
+          and len(small_px) == 0)
+
+    has_native_confirm = any(
+        re.search(r"\bconfirm\(", src)
+        for src in (app_js_hf, disc_js_ux, apro_js_ux, ws_js_ux)
+    )
+    check("Passo 5: confirmModal in-app presente e zero window.confirm() nos módulos JS",
+          'id="confirm-modal"' in idx_ux
+          and 'role="alertdialog"' in idx_ux
+          and "function confirmModal(" in app_js_hf
+          and not has_native_confirm)
+
+    check("Responsividade Parte 1: modais/nav roláveis, mini-player podcast, resize sync e /painel fluido",
+          "overflow-y: auto; overscroll-behavior: contain;" in css_ux
+          and "nav { display: flex; flex-direction: column; gap: 2px; flex: 1; min-height: 0; overflow-y: auto;" in css_ux
+          and "body.podcast-mode:not(.player-fs) #player #btn-next" in css_ux
+          and ".dl-row, .off-row { flex-wrap: wrap;" in css_ux
+          and "activateNav(currentTab);" in app_js_hf
+          and "syncFsButtons();" in app_js_hf
+          and "minmax(min(300px,100%),1fr)" in pwa_assets._PAINEL_CSS)
+
+    painel_html_ux = tc.get("/painel").text
+    has_native_prompt = bool(re.search(r"(?<![.\w])prompt\(", app_js_hf))
+    check("UX Parte 2 & 3: Aurora mobile bar, compacto 44px, sidebar persistente, #token-modal e /painel WCAG",
+          'html[data-theme="aurora"] .sidebar' in css_ux
+          and "html[data-layout=\"compact\"] .track img { width: 44px; height: 44px;" in css_ux
+          and "mw-sidebar-closed" in app_js_hf
+          and 'id="token-modal"' in idx_ux
+          and not has_native_prompt
+          and "#94949e" in pwa_assets._PAINEL_CSS
+          and "id='painel-cfm'" in painel_html_ux
+          and "return confirm(" not in painel_html_ux)
+
+    # ── 22) túnel cloudflare: estado conectando, race-guard, pair_url e fallback http2 ─
+    print("\n22) túnel cloudflare: estado conectando, race-guard, pair_url e fallback http2")
+    with A._CF_TUNNEL_LOCK:
+        orig_cf_proc = A._CF_TUNNEL_PROC
+        orig_cf_url = A._CF_TUNNEL_URL
+        orig_cf_st = A._CF_TUNNEL_STATUS
+    try:
+        with A._CF_TUNNEL_LOCK:
+            A._CF_TUNNEL_PROC = None
+            A._CF_TUNNEL_URL = None
+            A._CF_TUNNEL_STATUS = "conectando"
+        st_conn = tc.get("/api/tunnel/status").json()
+        p_conn = tc.get("/painel").text
+
+        with A._CF_TUNNEL_LOCK:
+            A._CF_TUNNEL_URL = "https://mock-tunnel.trycloudflare.com"
+            A._CF_TUNNEL_STATUS = "ativo"
+        st_ok = tc.get("/api/tunnel/status").json()
+
+        with A._CF_TUNNEL_LOCK:
+            A._CF_TUNNEL_URL = None
+            A._CF_TUNNEL_STATUS = "erro: 429 Too Many Requests"
+        p_err = tc.get("/painel").text
+
+        app_src = (A.BASE / "app.py").read_text(encoding="utf-8")
+        check("túnel reporta active=True durante 'conectando', pair_url/?sk=, erro no /painel e fallback http2",
+              st_conn.get("active") is True
+              and "Conectando" in p_conn
+              and st_ok.get("pair_url") == f"https://mock-tunnel.trycloudflare.com/?sk={A._pair_key()}"
+              and "Falha no túnel" in p_err
+              and "429 Too Many Requests" in p_err
+              and '"http2"' in app_src
+              and "_CF_TUNNEL_GEN" in app_src)
+    finally:
+        with A._CF_TUNNEL_LOCK:
+            A._CF_TUNNEL_PROC = orig_cf_proc
+            A._CF_TUNNEL_URL = orig_cf_url
+            A._CF_TUNNEL_STATUS = orig_cf_st
+
+    # ── 23) endurecimento: Host/Origin, túnel com fechadura, cloudflared órfão, exclusão de usuário ─
+    print("\n23) endurecimento do backend: Host/Origin, túnel x fechadura, órfãos e exclusão de usuário")
+
+    # 1. Host: cliente local com Host de outro domínio (DNS rebinding) é barrado; IP/localhost passam
+    r_evil = tc.get("/api/me", headers={"host": "evil.example.com"})
+    r_loop = tc.get("/api/me", headers={"host": "127.0.0.1:8787"})
+    r_lanip = tc.get("/api/me", headers={"host": "192.168.1.5:8787"})
+    r_v6 = tc.get("/api/me", headers={"host": "[::1]:8787"})
+    check("cliente local: Host de domínio estranho -> 403; localhost/IP/[::1] -> 200",
+          r_evil.status_code == 403 and r_loop.status_code == 200
+          and r_lanip.status_code == 200 and r_v6.status_code == 200,
+          f"{r_evil.status_code}/{r_loop.status_code}/{r_lanip.status_code}/{r_v6.status_code}")
+
+    # 2. Origin: POST cross-site contra localhost é barrado; mesma origem e curl (sem Origin) passam
+    r_xs = tc.post("/api/logout", headers={"origin": "http://evil.example.com"})
+    r_null = tc.post("/api/logout", headers={"origin": "null"})
+    r_same = tc.post("/api/logout", headers={"origin": "http://testserver"})
+    r_nohdr = tc.post("/api/logout")
+    check("cliente local: POST com Origin externo/null -> 403; mesma origem e sem Origin -> 200",
+          r_xs.status_code == 403 and r_null.status_code == 403
+          and r_same.status_code == 200 and r_nohdr.status_code == 200,
+          f"{r_xs.status_code}/{r_null.status_code}/{r_same.status_code}/{r_nohdr.status_code}")
+
+    # 3. Cliente remoto (IP real via túnel) não é afetado pela checagem local
+    prev_lock23 = A.SETTINGS.get("pairing_required")
+    try:
+        A.SETTINGS["pairing_required"] = False
+        r_remote = tc.get("/api/me", headers={"host": "meu-dominio.exemplo.com", "cf-connecting-ip": "203.0.113.9"})
+        check("cliente remoto (cf-connecting-ip público) com Host de domínio próprio continua 200",
+              r_remote.status_code == 200, str(r_remote.status_code))
+    finally:
+        A.SETTINGS["pairing_required"] = prev_lock23
+
+    # 4. WebSocket: Origin externo é recusado para o "PC Principal"; mesma origem conecta
+    ws_evil_blocked = False
+    try:
+        with tc.websocket_connect("/ws", headers={"origin": "http://evil.example.com"}) as ws_evil:
+            ws_evil.receive_json()
+    except Exception:
+        ws_evil_blocked = True
+    ws_same_ok = False
+    try:
+        with tc.websocket_connect("/ws", headers={"origin": "http://testserver"}) as ws_same:
+            ws_same_ok = ws_same.receive_json().get("type") == "welcome"
+    except Exception:
+        ws_same_ok = False
+    check("/ws local: Origin externo é recusado; mesma origem recebe 'welcome'", ws_evil_blocked and ws_same_ok,
+          f"blocked={ws_evil_blocked} same_ok={ws_same_ok}")
+
+    # 5. Ligar o túnel liga a fechadura (sem baixar/rodar cloudflared de verdade)
+    orig_ensure, orig_reap = A._ensure_cloudflared, A._reap_stale_cloudflared
+    with A._CF_TUNNEL_LOCK:
+        orig_cf_st23 = A._CF_TUNNEL_STATUS
+    try:
+        A._ensure_cloudflared = lambda: None
+        A._reap_stale_cloudflared = lambda: None
+        A.SETTINGS["pairing_required"] = False
+        with A._CF_TUNNEL_LOCK:
+            A._CF_TUNNEL_STATUS = "desligado"
+        A._start_cloudflared_tunnel(8787)
+        locked_by_tunnel = A.SETTINGS.get("pairing_required") is True
+        for _ in range(50):                       # espera o worker (sem binário) terminar
+            if not str(A._CF_TUNNEL_STATUS).startswith("conectando"):
+                break
+            time.sleep(0.05)
+        check("_start_cloudflared_tunnel liga a fechadura automaticamente", locked_by_tunnel)
+    finally:
+        A._ensure_cloudflared, A._reap_stale_cloudflared = orig_ensure, orig_reap
+        A.SETTINGS["pairing_required"] = prev_lock23
+        with A._CF_TUNNEL_LOCK:
+            A._CF_TUNNEL_STATUS = orig_cf_st23
+
+    # 6. Painel avisa quando o túnel está ligado com a fechadura aberta
+    from painel_ui import render_painel_html as _render23
+    _u23 = [{"id": 1, "name": "Principal", "token": "tok", "is_admin": 1, "last_seen": None}]
+    p_open_cf = _render23(users=_u23, port=8787, primary_ip="127.0.0.1", pairing_on=False,
+                          cf_on=True, cf_url="https://x.trycloudflare.com", cf_status="ativo")
+    p_open_lan = _render23(users=_u23, port=8787, primary_ip="127.0.0.1", pairing_on=False, cf_on=False)
+    check("painel: aviso 'túnel exposto' só quando túnel ligado + fechadura aberta",
+          "túnel exposto" in p_open_cf and "túnel exposto" not in p_open_lan and "Aberto na rede local" in p_open_lan)
+
+    # 7. PID file de cloudflared antigo: PID que não é cloudflared NÃO é morto e o arquivo é limpo
+    A._CF_PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
+    A._reap_stale_cloudflared()
+    A._CF_PID_FILE.write_text("999999", encoding="utf-8")
+    A._reap_stale_cloudflared()
+    check("reap de cloudflared órfão ignora PID alheio e remove o PID file", not A._CF_PID_FILE.exists())
+
+    # 8. Excluir usuário limpa podcasts, progresso e rádios favoritas
+    tc.post("/painel/users", data={"name": "Perfil Para Excluir 23"}, follow_redirects=False)
+    with sqlite3.connect(A.DB) as db:
+        uid23 = db.execute("SELECT id FROM users WHERE name = ?", ("Perfil Para Excluir 23",)).fetchone()[0]
+        db.execute("INSERT INTO podcast_subs (user_id, browse_id, title) VALUES (?,?,?)", (uid23, "UC_x", "Pod"))
+        db.execute("INSERT INTO podcast_progress (user_id, video_id, position) VALUES (?,?,?)", (uid23, "vid23", 12.0))
+        db.execute("INSERT INTO live_radio_favs (user_id, stationuuid, name, stream_url) VALUES (?,?,?,?)",
+                   (uid23, "st23", "Radio", "https://exemplo.com/live"))
+    tc.post(f"/painel/users/{uid23}/delete", follow_redirects=False)
+    with sqlite3.connect(A.DB) as db:
+        left23 = sum(db.execute(f"SELECT COUNT(*) FROM {t} WHERE user_id=?", (uid23,)).fetchone()[0]
+                     for t in ("podcast_subs", "podcast_progress", "live_radio_favs", "favorites", "history"))
+    check("excluir usuário remove podcast_subs, podcast_progress e live_radio_favs", left23 == 0, f"sobraram {left23}")
+
+    # ── 24) leva 2: tetos de concorrência, proxy de rádio, limites do WS, erros, checksum ─
+    print("\n24) tetos de extração, proxy de rádio fechado, limites do /ws, erros sem detalhe e checksum")
+    import hashlib as _hl24
+    import threading as _th24
+    from fastapi import HTTPException as _HE24
+
+    # 1. Erros: convidado recebe texto genérico; admin vê o erro SEM segredos + dicas
+    raw_err = RuntimeError(f"ProxyError http://joao:senha123@proxy.local:3128 em {A.BASE}/yt.py: Requested format is not available")
+    g_msg = A._friendly_error(raw_err)
+    a_msg = A._friendly_error(raw_err, admin=True)
+    check("_friendly_error: convidado sem proxy/caminho/pip; admin com dica mas credenciais e caminho redigidos",
+          "senha123" not in g_msg and str(A.BASE) not in g_msg and "pip" not in g_msg
+          and "senha123" not in a_msg and str(A.BASE) not in a_msg
+          and "***:***@" in a_msg and "pip install -U yt-dlp" in a_msg, f"{g_msg!r} | {a_msg!r}")
+
+    # 2. Teto de extrações: sem vaga, /api/stream devolve 503 + Retry-After; /api/resolve não espera
+    orig_gate, orig_acq, orig_rgate = A._extract_gate, A._acquire_extract_gate, A._resolve_gate
+    try:
+        A._extract_gate = _th24.BoundedSemaphore(0)
+        A._acquire_extract_gate = lambda wait=0.05: orig_acq(wait)
+        r_busy = tc.get("/api/stream/abcdefghijk")
+        A._resolve_gate = _th24.BoundedSemaphore(0)
+        r_res = tc.get("/api/resolve/abcdefghijk")
+        check("sem vaga de extração: /api/stream -> 503 com Retry-After; /api/resolve -> 200 url nula sem esperar",
+              r_busy.status_code == 503 and r_busy.headers.get("retry-after") == "3"
+              and r_res.status_code == 200 and r_res.json().get("url") is None,
+              f"{r_busy.status_code} {r_res.status_code}")
+    finally:
+        A._extract_gate, A._acquire_extract_gate, A._resolve_gate = orig_gate, orig_acq, orig_rgate
+
+    # 3. Proxy de rádio: URL pública desconhecida é recusada; conhecida abre e devolve a vaga ao terminar
+    class _FakeStream:
+        status_code, ok, is_redirect = 200, True, False
+        headers = {"content-type": "audio/mpeg"}
+        def iter_content(self, chunk_size=1):
+            yield b"abc"
+        def close(self):
+            pass
+    radio_url = "https://1.1.1.1/live24.mp3"
+    r_unk = tc.get("/api/radios/stream", params={"url": radio_url})
+    A._radio_remember([radio_url])
+    orig_get24 = A.requests.get
+    free_before = A._radio_gate._value
+    try:
+        A.requests.get = lambda *a, **kw: _FakeStream()
+        r_known = tc.get("/api/radios/stream", params={"url": radio_url})
+    finally:
+        A.requests.get = orig_get24
+    orig_radio_gate = A._radio_gate
+    try:
+        A._radio_gate = _th24.BoundedSemaphore(0)
+        r_full = tc.get("/api/radios/stream", params={"url": radio_url})
+    finally:
+        A._radio_gate = orig_radio_gate
+    check("proxy de rádio: desconhecida 403; conhecida 200 e libera a vaga; sem vaga 503",
+          r_unk.status_code == 403 and r_known.status_code == 200 and r_known.content == b"abc"
+          and A._radio_gate._value == free_before and r_full.status_code == 503,
+          f"{r_unk.status_code}/{r_known.status_code}/{A._radio_gate._value}vs{free_before}/{r_full.status_code}")
+
+    # 4. WebSocket: código de sala com 8 caracteres; tentativas de adivinhar código derrubam a conexão
+    with tc.websocket_connect("/ws") as wsx:
+        wsx.receive_json()
+        wsx.send_json({"type": "lt_create"})
+        room_msg = wsx.receive_json()
+        code8 = (room_msg.get("room") or {}).get("code", "")
+    guessed_out = False
+    try:
+        with tc.websocket_connect("/ws") as wsg:
+            wsg.receive_json()
+            for i in range(A._WS_MAX_BAD_JOINS + 2):
+                wsg.send_json({"type": "lt_join", "code": f"ZZZZ{i:04d}"})
+                wsg.receive_json()
+    except Exception:
+        guessed_out = True
+    check("/ws: sala nova tem código de 8 chars; adivinhar códigos derruba a conexão",
+          len(code8) == 8 and guessed_out, f"code={code8!r} guessed_out={guessed_out}")
+
+    # 5. WebSocket: teto por IP e APP_TOKEN também valem para o /ws
+    orig_max_ip = A._WS_MAX_PER_IP
+    over_ip = False
+    try:
+        A._WS_MAX_PER_IP = 1
+        with tc.websocket_connect("/ws") as ws_a:
+            ws_a.receive_json()
+            try:
+                with tc.websocket_connect("/ws") as ws_b:
+                    ws_b.receive_json()
+            except Exception:
+                over_ip = True
+    finally:
+        A._WS_MAX_PER_IP = orig_max_ip
+    released = not A._ws_ip_conns
+    orig_app_token = A.APP_TOKEN
+    no_tok_blocked, tok_ok = False, False
+    try:
+        A.APP_TOKEN = "segredo-de-teste-123"
+        try:
+            with tc.websocket_connect("/ws") as ws_nt:
+                ws_nt.receive_json()
+        except Exception:
+            no_tok_blocked = True
+        with tc.websocket_connect("/ws?token=segredo-de-teste-123") as ws_t:
+            tok_ok = ws_t.receive_json().get("type") == "welcome"
+    finally:
+        A.APP_TOKEN = orig_app_token
+    check("/ws: 2ª conexão do mesmo IP recusada (teto) e vagas devolvidas; com APP_TOKEN exige token",
+          over_ip and released and no_tok_blocked and tok_ok,
+          f"over_ip={over_ip} released={released} no_tok={no_tok_blocked} tok_ok={tok_ok}")
+
+    # 6. cloudflared: versão fixa; download que não confere com o SHA-256 é descartado, o que confere é aceito
+    asset24 = A._cloudflared_asset_name()
+    url24 = A._cloudflared_download_url()
+    orig_find, orig_get25 = A._find_cloudflared, A.requests.get
+    orig_hash = dict(A._CLOUDFLARED_SHA256)
+    class _FakeDl:
+        ok = True
+        def __init__(self, payload): self._p = payload
+        def iter_content(self, chunk_size=1): yield self._p
+    bin_dir24 = A.DATA / "bin"
+    dest24 = bin_dir24 / A._cloudflared_binary_name()
+    try:
+        A._find_cloudflared = lambda: None
+        A.requests.get = lambda *a, **kw: _FakeDl(b"binario-adulterado")
+        bad = A._ensure_cloudflared()
+        bad_left = dest24.exists()
+        A._CLOUDFLARED_SHA256[asset24] = _hl24.sha256(b"binario-legitimo").hexdigest()
+        A.requests.get = lambda *a, **kw: _FakeDl(b"binario-legitimo")
+        good = A._ensure_cloudflared()
+    finally:
+        A._find_cloudflared, A.requests.get = orig_find, orig_get25
+        A._CLOUDFLARED_SHA256.clear(); A._CLOUDFLARED_SHA256.update(orig_hash)
+        dest24.unlink(missing_ok=True)
+    check("cloudflared: URL com versão fixa (sem 'latest'); hash errado descartado; hash certo aceito",
+          asset24 is not None and f"/download/{A._CLOUDFLARED_VERSION}/" in url24 and "latest" not in url24
+          and bad is None and not bad_left and good is not None,
+          f"url={url24} bad={bad} good={good}")
+
     print(f"\n{'='*60}\n  {OKS} passaram, {len(FAILS)} falharam")
     if FAILS:
         print("  FALHAS: " + ", ".join(FAILS))

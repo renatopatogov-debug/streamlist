@@ -30,21 +30,24 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Vem pronto da imagem oficial, sem script de instalação (mais previsível).
 COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
 
+# Servidor e plugin do PO Token precisam ser da MESMA versão (e agora ela é fixa, não o HEAD).
+ARG BGUTIL_VERSION=2.0.2
+
 WORKDIR /app
 COPY requirements-server.txt ./
-RUN pip install -r requirements-server.txt
+RUN pip install -r requirements-server.txt "bgutil-ytdlp-pot-provider==${BGUTIL_VERSION}"
 
 # Provedor de PO Token (servidor HTTP em 127.0.0.1:4416). O app sobe o Deno
 # sozinho no arranque e cai no modo script se isto não existir. Best-effort:
 # sem rede no build, a imagem ainda funciona (só sem PO Token).
-RUN git clone --depth 1 https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git \
+RUN git clone --depth 1 --branch "${BGUTIL_VERSION}" https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git \
         /opt/bgutil-ytdlp-pot-provider \
     && cd /opt/bgutil-ytdlp-pot-provider/server \
     && (deno install >/dev/null 2>&1 || true) \
     && echo "provedor de PO Token baixado"
 
 # Código e assets PWA (dados ficam no volume /data, não na imagem)
-COPY app.py pwa_assets.py manifest.webmanifest icon-192.png icon-512.png icon-maskable-512.png ./
+COPY app.py pwa_assets.py lyrics_service.py metadata_service.py painel_ui.py discover_service.py hifi_service.py manifest.webmanifest icon-192.png icon-512.png icon-maskable-512.png ./
 COPY static ./static
 
 # Usuário não-root e pasta de dados

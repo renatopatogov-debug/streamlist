@@ -9,6 +9,10 @@ Variáveis de ambiente (todas opcionais):
   FORCE_IPV4=1                               → força IPv4
   USE_COOKIES=1 (com cookies.txt na pasta)   → usa cookies do navegador
   AUTO_UPDATE_YTDLP=1                        → atualiza o yt-dlp automaticamente ao iniciar
+  ALLOWED_HOSTS=meu.dominio.com,outro.com    → Hosts extras aceitos de clientes locais (proxy reverso na mesma máquina)
+  STREAM_EXTRACT_MAX=10                      → extrações simultâneas no /api/stream (excedente: 503 + Retry-After)
+  RADIO_STREAMS_MAX=8                        → rádios ao vivo simultâneas pelo proxy
+  WS_MAX_PER_IP=20                           → conexões /ws simultâneas por IP
 
 A aba "Config" do app grava settings.json na pasta do app (cache local + limite,
 clients em paralelo, timeout por onda, IPv4, cookies, qualidade dos MP3) — as
@@ -26,7 +30,7 @@ logger = logging.getLogger("stremmusic")
 if sys.platform == "win32":
     try:
         if hasattr(sys.stdout, "reconfigure"):
-            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
         if hasattr(sys.stderr, "reconfigure"):
             sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
@@ -55,6 +59,7 @@ if sys.platform == "win32":
         _ProactorBasePipeTransport._call_connection_lost = _quiet_call_connection_lost
     except Exception:
         pass
+import asyncio
 import importlib
 import urllib.parse
 import concurrent.futures as cf
@@ -63,7 +68,8 @@ from pathlib import Path
 
 import requests
 from requests.adapters import HTTPAdapter
-from fastapi import (FastAPI, HTTPException, Query, Request, UploadFile, File)
+from fastapi import (FastAPI, HTTPException, Query, Request, UploadFile, File,
+                     WebSocket, WebSocketDisconnect)
 from fastapi.responses import (HTMLResponse, FileResponse, StreamingResponse,
                                Response, RedirectResponse)
 from starlette.concurrency import run_in_threadpool
@@ -353,34 +359,60 @@ def _candidate_ips() -> list:
     ips.sort(key=lambda ip: 1 if ip.startswith("100.") else 0)  # Tailscale por último
     return ips
 
+_ips_cache: tuple[float, list] = (0.0, [])
+
+def _candidate_ips_cached(ttl: float = 30.0) -> list:
+    """O painel chamava _candidate_ips() 2x por abertura (2 `ipconfig` de até 5s). Agora 1x e com cache."""
+    global _ips_cache
+    ts, ips = _ips_cache
+    if ips and time.time() - ts < ttl:
+        return ips
+    ips = _candidate_ips()
+    _ips_cache = (time.time(), ips)
+    return ips
+
 # ---------- Cloudflare Quick Tunnel (acesso seguro HTTPS na rua sem abrir portas) ----------
 _CF_TUNNEL_PROC: subprocess.Popen | None = None
 _CF_TUNNEL_URL: str | None = None
 _CF_TUNNEL_STATUS: str = "desligado"
+_CF_TUNNEL_GEN: int = 0
 _CF_TUNNEL_LOCK = threading.Lock()
 
 def _cloudflared_binary_name() -> str:
     return "cloudflared.exe" if os.name == "nt" else "cloudflared"
 
-def _cloudflared_download_url() -> str | None:
+# Versão FIXA + SHA-256 (digest publicado pelo GitHub para cada asset). Antes baixava
+# `releases/latest` e executava sem conferir nada: um release ruim entrava no próximo arranque.
+# Para atualizar: troque a versão e os hashes (gh api repos/cloudflare/cloudflared/releases/tags/<versão>).
+_CLOUDFLARED_VERSION = "2026.12.1"
+_CLOUDFLARED_SHA256 = {
+    "cloudflared-windows-amd64.exe": "a2d069c637a199e208a83fc38247ae7cccd128d90d2335ed74f31224cb83db3b",
+    "cloudflared-windows-386.exe": "a0ced322915f9daf6ec94d17c0873ee1b50a02a1f5a78768231bb0fdf7e0e34e",
+    "cloudflared-linux-amd64": "0b11d07d65a43a66da5f9a883a8defe8aa5da0d69b4cfcf461601cd32cbf7657",
+    "cloudflared-linux-arm64": "b577984c074b37547753266775915340caf31b43893d26f62093bec172b89ae9",
+    "cloudflared-linux-arm": "9abbc69b4a2474653c057f92f03ab2cb02e026ceb85231cba2461877290225e1",
+}
+
+def _cloudflared_asset_name() -> str | None:
     import platform
     sys_name = platform.system().lower()
     mach = platform.machine().lower()
     if sys_name == "windows":
-        if "64" in mach or "amd64" in mach or "x86_64" in mach:
-            return "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe"
-        return "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-386.exe"
-    elif sys_name == "linux":
+        return "cloudflared-windows-amd64.exe" if any(k in mach for k in ("64", "amd64", "x86_64")) \
+            else "cloudflared-windows-386.exe"
+    if sys_name == "linux":
         if "aarch64" in mach or "arm64" in mach:
-            return "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64"
-        elif "arm" in mach:
-            return "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm"
-        return "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
-    elif sys_name == "darwin":
-        if "arm64" in mach:
-            return "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-arm64"
-        return "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-amd64"
-    return None
+            return "cloudflared-linux-arm64"
+        if "arm" in mach:
+            return "cloudflared-linux-arm"
+        return "cloudflared-linux-amd64"
+    return None          # macOS vem em .tgz: instale com `brew install cloudflared` (o app acha no PATH)
+
+def _cloudflared_download_url() -> str | None:
+    asset = _cloudflared_asset_name()
+    if not asset or asset not in _CLOUDFLARED_SHA256:
+        return None
+    return f"https://github.com/cloudflare/cloudflared/releases/download/{_CLOUDFLARED_VERSION}/{asset}"
 
 def _find_cloudflared() -> Path | None:
     w = shutil.which("cloudflared")
@@ -403,15 +435,22 @@ def _ensure_cloudflared() -> Path | None:
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / _cloudflared_binary_name()
     part = dest_dir / f".{uuid.uuid4().hex[:6]}.cftmp"
-    print(f"  ☁️  Baixando Cloudflare Tunnel ({_cloudflared_binary_name()})...")
+    print(f"  ☁️  Baixando Cloudflare Tunnel {_CLOUDFLARED_VERSION} ({_cloudflared_binary_name()})...")
     try:
+        import hashlib
         r = requests.get(url, stream=True, timeout=30)
         if not r.ok:
             return None
+        h = hashlib.sha256()
         with open(part, "wb") as f:
             for chunk in r.iter_content(chunk_size=1024 * 1024):
                 if chunk:
+                    h.update(chunk)
                     f.write(chunk)
+        if h.hexdigest() != _CLOUDFLARED_SHA256.get(_cloudflared_asset_name() or "", ""):
+            part.unlink(missing_ok=True)
+            print("  ❌ cloudflared baixado NÃO confere com o SHA-256 esperado — descartado, não será executado.")
+            return None
         part.replace(dest)
         if os.name != "nt":
             dest.chmod(0o755)
@@ -422,23 +461,143 @@ def _ensure_cloudflared() -> Path | None:
         print(f"  ⚠️ Falha ao baixar Cloudflare Tunnel: {e}")
         return None
 
+def _cf_is_active() -> bool:
+    proc = _CF_TUNNEL_PROC
+    if proc is not None and proc.poll() is None:
+        return True
+    return _CF_TUNNEL_STATUS == "conectando"
+
+
+_CF_PID_FILE = DATA / ".cloudflared.pid"
+_cf_job_handle = None
+
+def _bind_child_lifetime(proc) -> None:
+    """Faz o filho morrer junto com o app, mesmo se o app for morto à força.
+
+    O `atexit` não roda ao fechar o console, matar o processo ou cair a luz — e o
+    cloudflared ficava órfão, mantendo a URL pública viva. No Windows o filho vai
+    para um Job Object com KILL_ON_JOB_CLOSE (o SO fecha o job quando o app morre);
+    no Linux o prctl(PDEATHSIG) é pedido no próprio Popen (ver _spawn_kwargs)."""
+    global _cf_job_handle
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+
+        if _cf_job_handle is None:
+            class _Basic(ctypes.Structure):
+                _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                            ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                            ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                            ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                            ("SchedulingClass", wintypes.DWORD)]
+
+            class _Io(ctypes.Structure):
+                _fields_ = [(n, ctypes.c_uint64) for n in (
+                    "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                    "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+            class _Ext(ctypes.Structure):
+                _fields_ = [("BasicLimitInformation", _Basic), ("IoInfo", _Io),
+                            ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                            ("PeakProcessMemoryUsed", ctypes.c_size_t), ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+            job = k32.CreateJobObjectW(None, None)
+            if not job:
+                return
+            info = _Ext()
+            info.BasicLimitInformation.LimitFlags = 0x2000          # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                return
+            _cf_job_handle = job
+        k32.AssignProcessToJobObject(_cf_job_handle, wintypes.HANDLE(int(proc._handle)))
+    except Exception as e:
+        logger.debug("job object indisponível: %s", e)
+
+def _spawn_kwargs() -> dict:
+    """Linux: o kernel manda SIGTERM ao filho se o app morrer (PR_SET_PDEATHSIG)."""
+    if not sys.platform.startswith("linux"):
+        return {}
+    def _pdeathsig():
+        try:
+            import ctypes, signal
+            ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGTERM)
+        except Exception:
+            pass
+    return {"preexec_fn": _pdeathsig}
+
+def _pid_is_cloudflared(pid: int) -> bool:
+    try:
+        if os.name == "nt":
+            out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                                 capture_output=True, text=True, timeout=5,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+        else:
+            out = subprocess.run(["ps", "-p", str(pid), "-o", "comm="],
+                                 capture_output=True, text=True, timeout=5).stdout
+        return "cloudflared" in out.lower()
+    except Exception:
+        return False
+
+def _reap_stale_cloudflared() -> None:
+    """Encerra o cloudflared que uma execução anterior deixou rodando (PID gravado em
+    DATA/.cloudflared.pid). Só mata se o PID ainda for mesmo um cloudflared."""
+    try:
+        pid = int(_CF_PID_FILE.read_text(encoding="utf-8").strip())
+    except Exception:
+        return
+    _CF_PID_FILE.unlink(missing_ok=True)
+    if pid <= 0 or pid == os.getpid() or not _pid_is_cloudflared(pid):
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=8,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        else:
+            os.kill(pid, 15)
+        print(f"  🧹 cloudflared órfão da execução anterior encerrado (PID {pid})")
+    except Exception:
+        pass
+
+def _lock_for_tunnel() -> None:
+    """Túnel = servidor alcançável pela internet. Liga a fechadura (só quem pareou
+    pelo QR entra) em vez de deixar qualquer dono da URL usar o PC como convidado.
+    O dono ainda pode destrancar de propósito no painel."""
+    if not SETTINGS.get("pairing_required"):
+        SETTINGS["pairing_required"] = True
+        _save_settings()
+        print("  🔒 Fechadura LIGADA automaticamente: o túnel expõe o servidor à internet "
+              "(só quem escaneou o QR entra).")
+
 def _start_cloudflared_tunnel(port: int = 8787):
-    global _CF_TUNNEL_PROC, _CF_TUNNEL_URL, _CF_TUNNEL_STATUS
+    global _CF_TUNNEL_PROC, _CF_TUNNEL_URL, _CF_TUNNEL_STATUS, _CF_TUNNEL_GEN
     with _CF_TUNNEL_LOCK:
-        if _CF_TUNNEL_PROC and _CF_TUNNEL_PROC.poll() is None:
+        if _cf_is_active():
             return _CF_TUNNEL_URL
+        _CF_TUNNEL_GEN += 1
+        my_gen = _CF_TUNNEL_GEN
+        _CF_TUNNEL_URL = None
         _CF_TUNNEL_STATUS = "conectando"
+    _lock_for_tunnel()
+    _reap_stale_cloudflared()
 
-    def _worker():
+    def _run_attempt(bin_path: Path, protocol: str | None) -> tuple[bool, str]:
         global _CF_TUNNEL_PROC, _CF_TUNNEL_URL, _CF_TUNNEL_STATUS
-        bin_path = _ensure_cloudflared()
-        if not bin_path or not bin_path.is_file():
-            with _CF_TUNNEL_LOCK:
-                _CF_TUNNEL_STATUS = "erro: binário não disponível"
-            return
-
-        cmd = [str(bin_path), "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"]
+        cmd = [str(bin_path), "tunnel", "--no-autoupdate"]
+        if protocol:
+            cmd.extend(["--protocol", protocol])
+        cmd.extend(["--url", f"http://127.0.0.1:{port}"])
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        url_announced = False
+        last_err = ""
+        proc = None
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -448,79 +607,124 @@ def _start_cloudflared_tunnel(port: int = 8787):
                 encoding="utf-8",
                 errors="replace",
                 bufsize=1,
-                creationflags=creationflags
+                creationflags=creationflags,
+                **_spawn_kwargs(),
             )
+            _bind_child_lifetime(proc)
             with _CF_TUNNEL_LOCK:
-                _CF_TUNNEL_PROC = proc
-
-            url_announced = False
-            for line in iter(proc.stdout.readline, ""):
-                if url_announced:
-                    continue
-                m = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", line)
-                if m:
-                    url_announced = True
-                    url = m.group(0)
-                    with _CF_TUNNEL_LOCK:
-                        _CF_TUNNEL_URL = url
-                        _CF_TUNNEL_STATUS = "ativo"
-                    k = _pair_key()
-                    full_link = f"{url}/?sk={k}"
-                    print(f"\n  ☁️  TÚNEL CLOUDFLARE ATIVO!")
-                    print(f"     Acesso mundial (4G/5G com HTTPS): {full_link}")
-                    print("     📷 Escaneie no celular para ouvir na rua ou instalar como PWA:\n")
+                if my_gen != _CF_TUNNEL_GEN:
                     try:
-                        import qrcode
-                        qr = qrcode.QRCode(border=1)
-                        qr.add_data(full_link)
-                        qr.print_ascii(invert=True)
+                        proc.terminate()
                     except Exception:
                         pass
+                    return (False, "cancelado")
+                _CF_TUNNEL_PROC = proc
+                try:
+                    _CF_PID_FILE.write_text(str(proc.pid), encoding="utf-8")
+                except Exception:
+                    pass
 
-            proc.wait()
+            for line in iter(proc.stdout.readline, ""):
+                if my_gen != _CF_TUNNEL_GEN:
+                    break
+                low = line.lower()
+                if " err " in low or "error" in low or "failed" in low or "429" in low:
+                    clean_err = line.strip()
+                    if clean_err:
+                        last_err = clean_err
+                if not url_announced:
+                    m = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", line)
+                    if m:
+                        url_announced = True
+                        url = m.group(0)
+                        with _CF_TUNNEL_LOCK:
+                            if my_gen == _CF_TUNNEL_GEN:
+                                _CF_TUNNEL_URL = url
+                                _CF_TUNNEL_STATUS = "ativo"
+                        k = _pair_key()
+                        full_link = f"{url}/?sk={k}"
+                        print(f"\n  ☁️  TÚNEL CLOUDFLARE ATIVO! ({protocol or 'auto'})")
+                        print(f"     Acesso mundial (4G/5G com HTTPS): {full_link}")
+                        print("     📷 Escaneie no celular para ouvir na rua ou instalar como PWA:\n")
+                        try:
+                            import qrcode
+                            qr = qrcode.QRCode(border=1)
+                            qr.add_data(full_link)
+                            qr.print_ascii(invert=True)
+                        except Exception:
+                            pass
+
+            rc = proc.wait()
+            if not url_announced and my_gen == _CF_TUNNEL_GEN:
+                return (False, last_err or f"cloudflared encerrou (código {rc})")
+            return (url_announced, last_err)
         except Exception as e:
-            print(f"  ⚠️ Erro no processo do túnel Cloudflare: {e}")
+            return (False, str(e))
         finally:
             try:
-                if proc.stdout:
+                if proc and proc.stdout:
                     proc.stdout.close()
             except Exception:
                 pass
             with _CF_TUNNEL_LOCK:
-                _CF_TUNNEL_STATUS = "desligado"
+                if _CF_TUNNEL_PROC is proc:
+                    _CF_TUNNEL_PROC = None
+                    _CF_PID_FILE.unlink(missing_ok=True)
+
+    def _worker():
+        global _CF_TUNNEL_URL, _CF_TUNNEL_STATUS
+        bin_path = _ensure_cloudflared()
+        if not bin_path or not bin_path.is_file():
+            with _CF_TUNNEL_LOCK:
+                if my_gen == _CF_TUNNEL_GEN:
+                    _CF_TUNNEL_STATUS = "erro: binário cloudflared não disponível"
+            return
+
+        ok, err_msg = _run_attempt(bin_path, None)
+        if not ok and my_gen == _CF_TUNNEL_GEN:
+            print(f"  ⚠️ Túnel Cloudflare falhou em modo auto ({err_msg or 'sem URL'}); tentando HTTP/2 (TCP 443)...")
+            ok, err_msg = _run_attempt(bin_path, "http2")
+
+        with _CF_TUNNEL_LOCK:
+            if my_gen == _CF_TUNNEL_GEN:
                 _CF_TUNNEL_URL = None
+                if not ok and err_msg and err_msg != "cancelado":
+                    _CF_TUNNEL_STATUS = f"erro: {err_msg[:140]}"
+                    print(f"  ❌ Túnel Cloudflare indisponível: {err_msg[:180]}")
+                else:
+                    _CF_TUNNEL_STATUS = "desligado"
 
     threading.Thread(target=_worker, daemon=True).start()
 
+
 def _stop_cloudflared_tunnel():
-    global _CF_TUNNEL_PROC, _CF_TUNNEL_URL, _CF_TUNNEL_STATUS
+    global _CF_TUNNEL_PROC, _CF_TUNNEL_URL, _CF_TUNNEL_STATUS, _CF_TUNNEL_GEN
     with _CF_TUNNEL_LOCK:
-        if _CF_TUNNEL_PROC and _CF_TUNNEL_PROC.poll() is None:
-            try:
-                _CF_TUNNEL_PROC.terminate()
-            except Exception:
-                pass
+        _CF_TUNNEL_GEN += 1
+        proc = _CF_TUNNEL_PROC
         _CF_TUNNEL_PROC = None
         _CF_TUNNEL_URL = None
         _CF_TUNNEL_STATUS = "desligado"
+    if proc and proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=2.0)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    try:
+        _CF_PID_FILE.unlink(missing_ok=True)
+    except Exception:
+        pass
 
 import atexit
 atexit.register(_stop_cloudflared_tunnel)
 
 
-def _qr_svg(data: str):
-    try:  # SVG puro: não precisa de Pillow
-        import io
-        import qrcode
-        import qrcode.image.svg
-        buf = io.BytesIO()
-        qrcode.make(data, image_factory=qrcode.image.svg.SvgPathImage,
-                    box_size=12, border=2).save(buf)
-        return buf.getvalue().decode("utf-8")
-    except Exception:
-        return None
-
 from pwa_assets import _LOCKED_HTML, _PAINEL_CSS, _EMBEDDED_ASSETS
+from painel_ui import qr_svg as _qr_svg, render_painel_html
 
 _last_seen_mem: dict[int, float] = {}
 _last_seen_lock = threading.Lock()
@@ -610,7 +814,7 @@ def _resolve_guard_user(sk_param: str | None, sk_cookie: str | None, local: bool
 _PUBLIC_PWA_PATHS = {
     "/manifest.webmanifest", "/sw.js", "/favicon.ico",
     "/icon-192.png", "/icon-512.png", "/icon-maskable-512.png",
-    "/static/app.css", "/static/app.js",
+    "/static/app.css", "/static/app.js", "/static/audio_pro.js", "/static/ws_remote.js", "/static/discover.js",
 }
 
 _LOCAL_HOSTS = ("127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost")
@@ -622,6 +826,45 @@ _TRUSTED_PROXY_HOSTS = (
 
 def _is_local_client(client: str) -> bool:
     return client in _LOCAL_HOSTS or client == "testclient"
+
+# ---- Host/Origin: "veio de localhost" só vale como admin se a requisição for de fato nossa ----
+# Uma página qualquer aberta no navegador do dono consegue falar com 127.0.0.1:8787
+# (fetch/WebSocket cross-site, ou DNS rebinding com Host de outro domínio). Para clientes
+# locais exigimos: Host = localhost / IP / nome da máquina / ALLOWED_HOSTS, e, quando o
+# navegador manda Origin (POST/PUT/DELETE e WebSocket), Origin == Host (mesma origem).
+# Clientes remotos não passam por aqui: eles dependem do token/cookie (SameSite=Lax).
+_ALLOWED_HOSTS = (
+    {"localhost", "testserver"}
+    | {h.strip().lower() for h in os.environ.get("ALLOWED_HOSTS", "").split(",") if h.strip()}
+)
+try:
+    _ALLOWED_HOSTS.add(socket.gethostname().strip().lower())
+except Exception:
+    pass
+
+def _host_name_only(host_header: str) -> str:
+    h = (host_header or "").strip().lower()
+    if h.startswith("["):                       # [::1]:8787
+        return h[1:h.find("]")] if "]" in h else h
+    return h.rsplit(":", 1)[0] if h.count(":") == 1 else h
+
+def _host_allowed(host_header: str) -> bool:
+    name = _host_name_only(host_header)
+    if not name or name in _ALLOWED_HOSTS or name.endswith(".localhost"):
+        return True
+    try:
+        ipaddress.ip_address(name)              # IP literal não é alvo de DNS rebinding
+        return True
+    except ValueError:
+        return False
+
+def _origin_matches_host(origin: str | None, host_header: str) -> bool:
+    if not origin:
+        return True                             # cliente não-navegador (curl, app) não manda Origin
+    o = origin.strip().lower()
+    if o == "null":
+        return False                            # file:// e iframes isolados
+    return urllib.parse.urlparse(o).netloc == (host_header or "").strip().lower()
 
 def _apply_sec_headers(resp: Response) -> Response:
     resp.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -636,6 +879,7 @@ _RATE_LIMITS: dict[str, tuple[int, float]] = {
     "ytplaylist": (20, 60.0),
     "stream": (90, 60.0),
     "download": (30, 60.0),
+    "radio": (20, 60.0),
 }
 
 def _check_rate_limit(request: Request, bucket: str):
@@ -658,6 +902,18 @@ def _check_rate_limit(request: Request, bucket: str):
             raise HTTPException(429, "Muitas requisições em pouco tempo — aguarde alguns segundos.")
         arr.append(now)
         _rl_hits[key] = arr
+
+# ---- Tetos de concorrência (as rotas `def` compartilham ~40 threads do AnyIO) ----
+_EXTRACT_MAX = max(2, int(os.environ.get("STREAM_EXTRACT_MAX", "10") or 10))
+_extract_gate = threading.BoundedSemaphore(_EXTRACT_MAX)               # /api/stream (extração real)
+_resolve_gate = threading.BoundedSemaphore(max(1, _EXTRACT_MAX // 3))  # /api/resolve (pré-aquecimento)
+_radio_gate = threading.BoundedSemaphore(max(2, int(os.environ.get("RADIO_STREAMS_MAX", "8") or 8)))
+
+def _acquire_extract_gate(wait: float = 15.0):
+    if not _extract_gate.acquire(timeout=wait):
+        raise HTTPException(503, "Servidor ocupado preparando outras faixas. Tente de novo em instantes.",
+                            headers={"Retry-After": "3"})
+    return _extract_gate
 
 def _resolve_client_ip(request: Request) -> str:
     """Resolve o IP real confiando em cabeçalhos de proxy só quando o peer é confiável."""
@@ -683,6 +939,16 @@ async def _pair_guard(request: Request, call_next):
     client = _resolve_client_ip(request)
     local = _is_local_client(client)
     request.state.is_local = local
+    if local:
+        host_hdr = request.headers.get("host") or ""
+        if not _host_allowed(host_hdr):
+            return _apply_sec_headers(Response(
+                "Host não permitido. Acesse por localhost, pelo IP da máquina ou defina ALLOWED_HOSTS.",
+                status_code=403, media_type="text/plain; charset=utf-8"))
+        if request.method not in ("GET", "HEAD", "OPTIONS") and not _origin_matches_host(
+                request.headers.get("origin"), host_hdr):
+            return _apply_sec_headers(Response("Origem não permitida.", status_code=403,
+                                               media_type="text/plain; charset=utf-8"))
     if path == "/painel" or path.startswith("/painel/"):
         if not local:  # painel é coisa do dono: nunca atravessa a rede
             return _apply_sec_headers(Response("Painel disponível só no PC do dono (localhost).",
@@ -716,145 +982,440 @@ async def _pair_guard(request: Request, call_next):
 
     return _apply_sec_headers(resp)
 
+# ---------- WebSocket Hub (Controle Remoto PC ↔ Celular & Progresso ao Vivo) ----------
+def _resolve_ws_ip(ws: WebSocket) -> str:
+    peer = (ws.client.host if ws.client else "") or ""
+    if peer not in _TRUSTED_PROXY_HOSTS:
+        return peer
+    cf_ip = (ws.headers.get("cf-connecting-ip") or "").strip()
+    if cf_ip:
+        return cf_ip
+    xff = (ws.headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        parts = [p.strip() for p in xff.split(",") if p.strip()]
+        for hop in reversed(parts):
+            if hop not in _TRUSTED_PROXY_HOSTS:
+                return hop
+        if parts:
+            return parts[0]
+    return peer
+
+_WS_ALLOWED_ACTIONS = {"toggle", "play", "pause", "next", "prev", "seek", "volume", "playTrack"}
+# Limites do /ws (antes: nenhum — convidado criava salas e mandava mensagens sem teto).
+_WS_MAX_PER_IP = max(2, int(os.environ.get("WS_MAX_PER_IP", "20") or 20))
+_WS_MAX_ROOMS = 200
+_WS_MSG_BURST, _WS_MSG_RATE = 40.0, 20.0        # token bucket por conexão: rajada de 40, 20 msgs/s
+_WS_MAX_BAD_JOINS = 8                           # códigos de sala errados antes de derrubar a conexão
+_ws_ip_conns: dict[str, int] = {}
+_ws_ip_lock = threading.Lock()
+
+def _ws_ip_acquire(ip: str) -> bool:
+    with _ws_ip_lock:
+        n = _ws_ip_conns.get(ip, 0)
+        if n >= _WS_MAX_PER_IP:
+            return False
+        _ws_ip_conns[ip] = n + 1
+        return True
+
+def _ws_ip_release(ip: str) -> None:
+    with _ws_ip_lock:
+        n = _ws_ip_conns.get(ip, 0) - 1
+        if n > 0:
+            _ws_ip_conns[ip] = n
+        else:
+            _ws_ip_conns.pop(ip, None)
+_ws_loop: asyncio.AbstractEventLoop | None = None
+
+class _WsHub:
+    def __init__(self):
+        self.rooms: dict[int, dict[str, dict]] = {}
+        self.room_active: dict[int, str] = {}
+        self.together: dict[str, dict] = {}
+        self.client_room: dict[str, str] = {}
+
+    def _lt_snapshot(self, code: str) -> dict | None:
+        rm = self.together.get(code)
+        if not rm:
+            return None
+        return {
+            "code": rm["code"],
+            "hostId": rm["host_id"],
+            "hostName": rm["host_name"],
+            "members": [{"id": m["id"], "name": m["name"], "isHost": m["id"] == rm["host_id"]} for m in rm["members"].values()],
+            "state": rm.get("state"),
+        }
+
+    async def lt_broadcast(self, code: str, payload: dict, exclude_id: str | None = None):
+        rm = self.together.get(code)
+        if not rm:
+            return
+        dead = []
+        for mid, m in list(rm["members"].items()):
+            if exclude_id and mid == exclude_id:
+                continue
+            ok = await self.send_one(m["ws"], payload)
+            if not ok:
+                dead.append(mid)
+        for mid in dead:
+            rm["members"].pop(mid, None)
+            self.client_room.pop(mid, None)
+
+    async def lt_leave(self, cid: str):
+        code = self.client_room.pop(cid, None)
+        if not code:
+            return
+        rm = self.together.get(code)
+        if not rm:
+            return
+        rm["members"].pop(cid, None)
+        if not rm["members"]:
+            self.together.pop(code, None)
+            return
+        if rm["host_id"] == cid:
+            nxt_id, nxt_m = next(iter(rm["members"].items()))
+            rm["host_id"] = nxt_id
+            rm["host_name"] = nxt_m["name"]
+        await self.lt_broadcast(code, {"type": "lt_room", "room": self._lt_snapshot(code)})
+
+    def list_devices(self, uid: int) -> list[dict]:
+        if uid <= 0:
+            return []
+        room = self.rooms.get(uid) or {}
+        active_id = self.room_active.get(uid, "")
+        out = []
+        for cid, info in list(room.items()):
+            st = info.get("state") or {}
+            out.append({
+                "id": cid,
+                "name": info.get("name") or "Dispositivo",
+                "canPlay": bool(info.get("can_play", True)),
+                "isLocal": bool(info.get("is_local", False)),
+                "isActive": cid == active_id,
+                "paused": bool(st.get("paused", True)),
+                "track": st.get("track"),
+            })
+        return out
+
+    def get_active_state(self, uid: int) -> dict | None:
+        if uid <= 0:
+            return None
+        room = self.rooms.get(uid) or {}
+        aid = self.room_active.get(uid)
+        if aid and aid in room and room[aid].get("state"):
+            return room[aid]["state"]
+        for info in room.values():
+            if info.get("state"):
+                return info["state"]
+        return None
+
+    async def send_one(self, ws: WebSocket, payload: dict) -> bool:
+        try:
+            await ws.send_json(payload)
+            return True
+        except Exception:
+            return False
+
+    async def send_user(self, uid: int, payload: dict, exclude_id: str | None = None):
+        if uid <= 0:
+            return
+        room = self.rooms.get(uid)
+        if not room:
+            return
+        dead = []
+        for cid, info in list(room.items()):
+            if exclude_id and cid == exclude_id:
+                continue
+            ok = await self.send_one(info["ws"], payload)
+            if not ok:
+                dead.append(cid)
+        for cid in dead:
+            room.pop(cid, None)
+
+    async def broadcast_devices(self, uid: int, exclude_id: str | None = None):
+        if uid <= 0:
+            return
+        await self.send_user(uid, {
+            "type": "devices",
+            "devices": self.list_devices(uid),
+            "activeDeviceId": self.room_active.get(uid) or "",
+            "activeState": self.get_active_state(uid),
+        }, exclude_id=exclude_id)
+
+_ws_hub = _WsHub()
+
+def _sanitize_ws_state(cid: str, dev_name: str, msg: dict) -> dict:
+    raw_t = msg.get("track") if isinstance(msg.get("track"), dict) else None
+    track = None
+    if raw_t and raw_t.get("videoId"):
+        track = {
+            "videoId": str(raw_t.get("videoId") or "")[:64],
+            "title": str(raw_t.get("title") or "")[:200],
+            "artist": str(raw_t.get("artist") or "")[:200],
+            "thumbnail": str(raw_t.get("thumbnail") or "")[:500],
+            "duration": str(raw_t.get("duration") or "")[:32],
+            "local": bool(raw_t.get("local", False)),
+        }
+    def _num(v, lo, hi, d=0.0):
+        try:
+            f = float(v)
+            return max(lo, min(hi, f)) if f == f else d
+        except Exception:
+            return d
+    return {
+        "deviceId": cid,
+        "deviceName": dev_name,
+        "track": track,
+        "paused": bool(msg.get("paused", True)),
+        "currentTime": _num(msg.get("currentTime"), 0.0, 86400.0, 0.0),
+        "duration": _num(msg.get("duration"), 0.0, 86400.0, 0.0),
+        "volume": _num(msg.get("volume"), 0.0, 1.0, 0.8),
+        "shuffle": bool(msg.get("shuffle", False)),
+        "repeatMode": int(_num(msg.get("repeatMode"), 0, 2, 0)),
+        "queueLen": int(_num(msg.get("queueLen"), 0, 5000, 0)),
+        "ts": time.time(),
+    }
+
+@app.websocket("/ws")
+async def ws_endpoint(ws: WebSocket):
+    global _ws_loop
+    ip = _resolve_ws_ip(ws)
+    local = _is_local_client(ip)
+    if local:
+        host_hdr = ws.headers.get("host") or ""
+        if not _host_allowed(host_hdr) or not _origin_matches_host(ws.headers.get("origin"), host_hdr):
+            await ws.close(code=4403)          # WebSocket cross-site / DNS rebinding contra o "PC Principal"
+            return
+    if APP_TOKEN:                                   # o /ws também fica atrás do APP_TOKEN (como /api/*)
+        tok = (ws.query_params.get("token") or ws.cookies.get("sm_token")
+               or (ws.headers.get("authorization") or "").removeprefix("Bearer ")).strip()
+        if not _tok_ok(tok):
+            await ws.close(code=4401)
+            return
+    sk_param = ws.query_params.get("sk")
+    sk_cookie = ws.cookies.get("sk")
+    matched_user, effective_user = await run_in_threadpool(_resolve_guard_user, sk_param, sk_cookie, local)
+
+    if SETTINGS.get("pairing_required") and not local and not matched_user:
+        await ws.close(code=4403)
+        return
+
+    user = effective_user or {"id": 0, "name": "Convidado", "token": "", "is_admin": 0}
+    uid = int(user.get("id") or 0)
+    await ws.accept()
+    if not _ws_ip_acquire(ip):
+        await ws.close(code=4429)                   # IP com conexões demais
+        return
+    _ws_loop = asyncio.get_running_loop()
+
+    cid = uuid.uuid4().hex[:8]
+    default_name = "PC Principal" if local else "Celular / Navegador"
+    entry = {
+        "id": cid,
+        "ws": ws,
+        "name": default_name,
+        "can_play": True,
+        "is_local": local,
+        "joined": time.time(),
+        "state": None,
+    }
+
+    if uid > 0:
+        room = _ws_hub.rooms.setdefault(uid, {})
+        room[cid] = entry
+
+    await _ws_hub.send_one(ws, {
+        "type": "welcome",
+        "clientId": cid,
+        "userId": uid,
+        "userName": str(user.get("name") or "Convidado"),
+        "devices": _ws_hub.list_devices(uid) if uid > 0 else [{"id": cid, "name": default_name, "canPlay": True, "isLocal": local, "isActive": False, "paused": True, "track": None}],
+        "activeDeviceId": _ws_hub.room_active.get(uid, "") if uid > 0 else "",
+        "activeState": _ws_hub.get_active_state(uid) if uid > 0 else None,
+    })
+
+    if uid > 0:
+        await _ws_hub.broadcast_devices(uid, exclude_id=cid)
+        # Envia progresso de jobs em andamento pertencentes a este usuário
+        with _pl_jobs_lock:
+            active_jobs = [
+                _job_snapshot(j) for j in _pl_jobs.values()
+                if j.get("user_id") == uid and j.get("status") not in ("concluída", "concluída com erros", "cancelada", "erro")
+            ]
+        for snap in active_jobs:
+            await _ws_hub.send_one(ws, {"type": "job_progress", "job": snap})
+
+    bucket, bucket_ts, bad_joins = _WS_MSG_BURST, time.monotonic(), 0
+    try:
+        while True:
+            raw = await ws.receive_text()
+            if len(raw) > 32768:
+                continue
+            _now = time.monotonic()
+            bucket = min(_WS_MSG_BURST, bucket + (_now - bucket_ts) * _WS_MSG_RATE)
+            bucket_ts = _now
+            if bucket < 1.0:
+                continue                            # acima de 20 msgs/s: descarta
+            bucket -= 1.0
+            try:
+                msg = json.loads(raw)
+            except Exception:
+                continue
+            if not isinstance(msg, dict):
+                continue
+            mtype = str(msg.get("type") or "")
+
+            if mtype == "ping":
+                await _ws_hub.send_one(ws, {"type": "pong"})
+                continue
+
+            if mtype == "hello":
+                dname = str(msg.get("deviceName") or "").strip()[:48]
+                if dname:
+                    entry["name"] = dname
+                if "canPlay" in msg:
+                    entry["can_play"] = bool(msg.get("canPlay"))
+                if uid > 0:
+                    await _ws_hub.broadcast_devices(uid)
+                continue
+
+            if mtype == "lt_create":
+                await _ws_hub.lt_leave(cid)
+                if len(_ws_hub.together) >= _WS_MAX_ROOMS:
+                    await _ws_hub.send_one(ws, {"type": "lt_error", "error": "Muitas salas abertas agora. Tente mais tarde."})
+                    continue
+                code = secrets.token_hex(4).upper()     # 8 caracteres (4,3 bilhões de combinações)
+                _ws_hub.together[code] = {
+                    "code": code,
+                    "host_id": cid,
+                    "host_name": entry["name"],
+                    "members": {cid: {"id": cid, "name": entry["name"], "ws": ws}},
+                    "state": None,
+                }
+                _ws_hub.client_room[cid] = code
+                await _ws_hub.send_one(ws, {"type": "lt_room", "room": _ws_hub._lt_snapshot(code)})
+                continue
+
+            if mtype == "lt_join":
+                code = re.sub(r"[^A-Z0-9]", "", str(msg.get("code") or "").upper())[:10]
+                rm = _ws_hub.together.get(code)
+                if not rm:
+                    bad_joins += 1
+                    await _ws_hub.send_one(ws, {"type": "lt_error", "error": "Sala não encontrada"})
+                    if bad_joins >= _WS_MAX_BAD_JOINS:
+                        await ws.close(code=4429)   # tentativa de adivinhar códigos
+                        return
+                    continue
+                await _ws_hub.lt_leave(cid)
+                rm["members"][cid] = {"id": cid, "name": entry["name"], "ws": ws}
+                _ws_hub.client_room[cid] = code
+                snap = _ws_hub._lt_snapshot(code)
+                await _ws_hub.send_one(ws, {"type": "lt_room", "room": snap})
+                await _ws_hub.lt_broadcast(code, {"type": "lt_room", "room": snap}, exclude_id=cid)
+                continue
+
+            if mtype == "lt_leave":
+                await _ws_hub.lt_leave(cid)
+                await _ws_hub.send_one(ws, {"type": "lt_room", "room": None})
+                continue
+
+            if mtype == "lt_sync":
+                code = _ws_hub.client_room.get(cid)
+                rm = _ws_hub.together.get(code or "")
+                if rm and rm.get("host_id") == cid:
+                    st = _sanitize_ws_state(cid, entry["name"], msg)
+                    rm["state"] = st
+                    await _ws_hub.lt_broadcast(code, {"type": "lt_state", "code": code, "state": st}, exclude_id=cid)
+                continue
+
+            if mtype == "lt_chat":
+                code = _ws_hub.client_room.get(cid)
+                txt = str(msg.get("text") or "").strip()[:200]
+                if code and txt:
+                    await _ws_hub.lt_broadcast(code, {"type": "lt_chat", "fromName": entry["name"], "text": txt, "ts": time.time()})
+                continue
+
+            # Visitante anônimo em LAN (uid == 0) não controla dispositivos nem compartilha sala
+            if uid <= 0:
+                continue
+
+            if mtype == "state":
+                prev_st = entry.get("state") or {}
+                st = _sanitize_ws_state(cid, entry["name"], msg)
+                entry["state"] = st
+                if not st["paused"] or not _ws_hub.room_active.get(uid) or _ws_hub.room_active.get(uid) == cid:
+                    if st["track"] or not _ws_hub.room_active.get(uid):
+                        _ws_hub.room_active[uid] = cid
+                await _ws_hub.send_user(uid, {
+                    "type": "state",
+                    "state": st,
+                    "activeDeviceId": _ws_hub.room_active.get(uid) or "",
+                }, exclude_id=cid)
+                prev_vid = (prev_st.get("track") or {}).get("videoId")
+                new_vid = (st.get("track") or {}).get("videoId")
+                if prev_vid != new_vid or prev_st.get("paused") != st.get("paused"):
+                    await _ws_hub.broadcast_devices(uid)
+
+            elif mtype == "cmd":
+                action = str(msg.get("action") or "")
+                if action not in _WS_ALLOWED_ACTIONS:
+                    continue
+                room = _ws_hub.rooms.get(uid) or {}
+                target_id = str(msg.get("targetId") or _ws_hub.room_active.get(uid) or "")
+                target = room.get(target_id)
+                if not target:
+                    continue
+                await _ws_hub.send_one(target["ws"], {
+                    "type": "cmd",
+                    "fromId": cid,
+                    "fromName": entry["name"],
+                    "action": action,
+                    "value": msg.get("value"),
+                })
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        _ws_ip_release(ip)
+        await _ws_hub.lt_leave(cid)
+        if uid > 0:
+            room = _ws_hub.rooms.get(uid)
+            if room:
+                room.pop(cid, None)
+                if _ws_hub.room_active.get(uid) == cid:
+                    _ws_hub.room_active.pop(uid, None)
+                    for other_id, other_info in room.items():
+                        ost = other_info.get("state")
+                        if ost and not ost.get("paused"):
+                            _ws_hub.room_active[uid] = other_id
+                            break
+                if not room:
+                    _ws_hub.rooms.pop(uid, None)
+                    _ws_hub.room_active.pop(uid, None)
+                else:
+                    await _ws_hub.broadcast_devices(uid)
+
 @app.get("/painel", response_class=HTMLResponse)
 def painel(request: Request):
-    port = request.url.port or 80
-    key = _pair_key()
+    port = request.url.port or int(os.environ.get("PORT", "8787"))
     on = bool(SETTINGS.get("pairing_required"))
-    cf_on = bool(_CF_TUNNEL_PROC and _CF_TUNNEL_PROC.poll() is None)
-    cf_connecting = cf_on and not _CF_TUNNEL_URL
-    primary_ip = _candidate_ips()[0] if _candidate_ips() else "127.0.0.1"
-
+    cf_on = _cf_is_active()
+    ips = _candidate_ips_cached()
+    primary_ip = ips[0] if ips else "127.0.0.1"
     with db() as con:
         users = [dict(r) for r in con.execute(
             "SELECT id, name, token, created_at, last_seen, is_admin FROM users ORDER BY is_admin DESC, id ASC"
         ).fetchall()]
-
-    user_cards = []
-    for u in users:
-        uid = int(u["id"])
-        raw_name = str(u["name"] or "")
-        uname = html.escape(raw_name, quote=True)
-        utok = urllib.parse.quote(str(u["token"] or ""), safe="-_.~")
-        is_adm = bool(u.get("is_admin"))
-        initial = html.escape((raw_name[:1] or "U").upper(), quote=True)
-        seen = u.get("last_seen")
-        seen_txt = html.escape(f"Visto em {seen[:16]}" if seen else "Nunca conectou", quote=True)
-        badge = "<span class='u-badge adm'>Admin</span>" if is_adm else "<span class='u-badge usr'>Convidado</span>"
-
-        cf_link = f"{_CF_TUNNEL_URL}/?sk={utok}" if _CF_TUNNEL_URL else None
-        local_link = f"http://{primary_ip}:{port}/?sk={utok}"
-        qr_target = cf_link or local_link
-        qr_svg = _qr_svg(qr_target) or "<div class='hint'>QR indisponível</div>"
-
-        links_html = ""
-        if cf_link:
-            cf_attr = html.escape(cf_link, quote=True)
-            links_html += (
-                f'<div class="u-link" title="Clique para copiar link da rua" data-url="{cf_attr}" '
-                f'onclick="navigator.clipboard.writeText(this.dataset.url);this.querySelector(\'.u-link-url\').textContent=\'Link copiado ✓\';">'
-                f'<span class="u-link-type">☁️ Link na Rua (4G/5G)</span>'
-                f'<div class="u-link-url">{cf_attr}</div></div>'
-            )
-        local_attr = html.escape(local_link, quote=True)
-        links_html += (
-            f'<div class="u-link" title="Clique para copiar link local" data-url="{local_attr}" '
-            f'onclick="navigator.clipboard.writeText(this.dataset.url);this.querySelector(\'.u-link-url\').textContent=\'Link copiado ✓\';">'
-            f'<span class="u-link-type">📶 Link no Wi-Fi</span>'
-            f'<div class="u-link-url">{local_attr}</div></div>'
-        )
-
-        del_btn = ""
-        if not is_adm:
-            confirm_attr = html.escape(f"Excluir o usuário {raw_name} e todos os seus favoritos/histórico?", quote=True)
-            del_btn = (
-                f'<form method="POST" action="/painel/users/{uid}/delete" style="display:inline" '
-                f'data-confirm="{confirm_attr}" onsubmit="return confirm(this.dataset.confirm);">'
-                f'<button type="submit" class="ghost btn-sm btn-del">🗑️ Excluir</button></form>'
-            )
-
-        qr_attr = html.escape(qr_target, quote=True)
-        admin_cls = 'admin' if is_adm else ''
-        u_card = (
-            f"<div class='u-card {admin_cls}'>"
-            f"<div class='u-top'>"
-            f"<div class='u-avatar'>{initial}</div>"
-            f"<div class='u-meta'><div class='u-name' title='{uname}'>{uname} {badge}</div><div class='u-seen'>{seen_txt}</div></div>"
-            f"</div>"
-            f"<div class='u-links'>{links_html}</div>"
-            f"<div class='qr'>{qr_svg}</div>"
-            f"<div class='hint'>📷 Aponte a câmera do celular de <b>{uname}</b></div>"
-            f"<div class='u-actions'>"
-            f"<button class='ghost btn-sm' data-url=\"{qr_attr}\" onclick=\"navigator.clipboard.writeText(this.dataset.url);this.textContent='Copiado ✓';\">📋 Copiar Link</button>"
-            f"<form method='POST' action='/painel/users/{uid}/rekey' style='display:inline'>"
-            f"<button type='submit' class='ghost btn-sm' title='Regera a chave de acesso deste usuário e desloga aparelhos antigos'>🔄 Renovar QR</button></form>"
-            f"{del_btn}"
-            f"</div>"
-            f"</div>"
-        )
-        user_cards.append(u_card)
-
-    btn = (
-        "<button class='ghost' onclick=\"fetch('/painel/toggle',{method:'POST'}).then(r=>r.json()).then(()=>location.reload())\">"
-        + ("Destrancar servidor" if on else "Trancar (só pareados)")
-        + "</button>"
-    )
-    badge_lock = (
-        "<span class='badge on'>🔒 Trancado · só pareados</span>" if on
-        else "<span class='badge off'>🔓 Aberto na rede local</span>"
-    )
-    cf_cls = "ghost" if cf_on else ""
-    cf_btn = (
-        f"<button class='{cf_cls}' onclick=\"this.disabled=true;this.textContent='Aguarde…';fetch('/painel/tunnel/toggle',{{method:'POST'}}).then(r=>r.json()).then(()=>location.reload())\">"
-        + ("Desligar Túnel" if cf_on else "☁️ Ligar Túnel Cloudflare (4G/5G)")
-        + "</button>"
-    )
-    cf_badge = ("<span class='badge cf-on'>☁️ Túnel Ativo</span>" if _CF_TUNNEL_URL
-                else ("<span class='badge cf-on'><span class='spin' style='width:10px;height:10px;border-width:1.5px;margin-right:5px'></span>Conectando…</span>" if cf_on
-                      else "<span class='badge cf-off'>Desligado</span>"))
-
-    poll_script = (
-        "<script>setInterval(()=>{fetch('/api/tunnel/status').then(r=>r.json()).then(d=>{if(d.url||!d.active)location.reload()}).catch(()=>{})},1200);</script>"
-        if cf_connecting else ""
-    )
-
-    return HTMLResponse(
-        "<!doctype html><html lang='pt-BR'><head><meta charset='utf-8'>"
-        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-        "<title>StremMusic · Painel do Host</title><style>" + _PAINEL_CSS + "</style></head><body>"
-        "<div class='wrap'>"
-        "<div class='top'>"
-        "<div class='brand'><div class='logo'>▶</div><div><h1>Strem<span>Music</span> · Host</h1>"
-        "<p class='sub'>Painel de gerenciamento de usuários, conexões e QR Codes</p></div></div>"
-        f"<a class='btn-open' href='http://127.0.0.1:{port}/'>↗ Abrir Player no PC</a>"
-        "</div>"
-        "<div class='controls-grid'>"
-        "<div class='ctrl-card'>"
-        "<div><div class='ctrl-head'><span class='ctrl-title'>Acesso na Rua (Cloudflare 4G/5G)</span>" + cf_badge + "</div>"
-        "<p class='ctrl-desc'>Gera link HTTPS seguro (trycloudflare.com). Ao ligar, os QR Codes dos usuários atualizam automaticamente para a URL da rua.</p></div>"
-        "<div class='ctrl-foot'>" + cf_btn + "</div>"
-        "</div>"
-        "<div class='ctrl-card'>"
-        "<div><div class='ctrl-head'><span class='ctrl-title'>Fechadura de Segurança</span>" + badge_lock + "</div>"
-        "<p class='ctrl-desc'>Quando trancado, apenas dispositivos que escanearam o QR Code de um dos usuários cadastrados conseguem acessar.</p></div>"
-        "<div class='ctrl-foot'>" + btn + "</div></div>"
-        "</div>"
-        "<div class='users-box'>"
-        "<div class='users-head'>"
-        "<div><div class='ctrl-title'>👥 Usuários & Perfis (Logins com QR Code Exclusivo)</div>"
-        "<p class='ctrl-desc' style='margin-top:2px'>Cada usuário tem seu próprio login. Os favoritos, histórico e playlists são separados para cada pessoa.</p></div>"
-        "<form method='POST' action='/painel/users' class='user-add-form'>"
-        "<input name='name' placeholder='Nome do amigo / cômodo…' maxlength='35' required autocomplete='off'>"
-        "<button type='submit'>＋ Criar Novo Login &amp; QR Code</button>"
-        "</form>"
-        "</div>"
-        "<div class='users-grid'>" + "".join(user_cards) + "</div>"
-        "</div>"
-        "<div class='foot'>"
-        f"<span>Player no PC: <a href='http://127.0.0.1:{port}/'>http://127.0.0.1:{port}/</a></span>"
-        "<span>Para instalar o PWA: abra a câmera no celular, escaneie o QR Code e toque em <b>Adicionar à tela inicial</b></span>"
-        "</div>"
-        "</div>" + poll_script + "</body></html>")
+    return HTMLResponse(render_painel_html(
+        users=users,
+        port=port,
+        primary_ip=primary_ip,
+        pairing_on=on,
+        cf_on=cf_on,
+        cf_url=_CF_TUNNEL_URL,
+        cf_status=_CF_TUNNEL_STATUS,
+        painel_css=_PAINEL_CSS,
+    ))
 
 def _check_csrf(request: Request):
     sec_site = request.headers.get("sec-fetch-site")
@@ -922,6 +1483,9 @@ def painel_delete_user(uid: int, request: Request):
         con.execute("DELETE FROM history WHERE user_id=?", (uid,))
         con.execute("DELETE FROM next_map WHERE user_id=?", (uid,))
         con.execute("DELETE FROM stations WHERE user_id=?", (uid,))
+        con.execute("DELETE FROM podcast_subs WHERE user_id=?", (uid,))
+        con.execute("DELETE FROM podcast_progress WHERE user_id=?", (uid,))
+        con.execute("DELETE FROM live_radio_favs WHERE user_id=?", (uid,))
         con.execute("DELETE FROM playlist_items WHERE playlist_id IN (SELECT id FROM local_playlists WHERE user_id=?)", (uid,))
         con.execute("DELETE FROM local_playlists WHERE user_id=?", (uid,))
         con.execute("DELETE FROM users WHERE id=?", (uid,))
@@ -930,7 +1494,7 @@ def painel_delete_user(uid: int, request: Request):
 @app.post("/painel/tunnel/toggle")
 def painel_tunnel_toggle(request: Request):
     _check_csrf(request)
-    cf_on = bool(_CF_TUNNEL_PROC and _CF_TUNNEL_PROC.poll() is None)
+    cf_on = _cf_is_active()
     if cf_on:
         _stop_cloudflared_tunnel()
         SETTINGS["cloudflare_tunnel"] = False
@@ -939,13 +1503,15 @@ def painel_tunnel_toggle(request: Request):
         _start_cloudflared_tunnel(port)
         SETTINGS["cloudflare_tunnel"] = True
     _save_settings()
-    return {"ok": True, "active": not cf_on}
+    return {"ok": True, "active": not cf_on, "status": _CF_TUNNEL_STATUS}
 
 @app.get("/api/tunnel/status")
 def tunnel_status(request: Request):
     _require_admin(request)
-    cf_on = bool(_CF_TUNNEL_PROC and _CF_TUNNEL_PROC.poll() is None)
-    return {"status": _CF_TUNNEL_STATUS, "active": cf_on, "url": _CF_TUNNEL_URL}
+    cf_on = _cf_is_active()
+    url = _CF_TUNNEL_URL
+    pair_url = f"{url}/?sk={_pair_key()}" if url else None
+    return {"status": _CF_TUNNEL_STATUS, "active": cf_on, "url": url, "pair_url": pair_url}
 
 # ---------- Banco ----------
 @contextmanager
@@ -953,6 +1519,7 @@ def db():
     con = sqlite3.connect(DB, timeout=10)
     con.row_factory = sqlite3.Row
     try:
+        con.execute("PRAGMA synchronous=NORMAL")   # é por conexão: sem isto só a do init_db usava NORMAL (as demais, FULL)
         yield con
         con.commit()
     except Exception:
@@ -978,7 +1545,7 @@ def init_db():
             is_admin INTEGER DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS favorites (user_id INTEGER NOT NULL DEFAULT 1, video_id TEXT NOT NULL, title TEXT, artist TEXT, thumbnail TEXT, added_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (user_id, video_id));
-        CREATE TABLE IF NOT EXISTS history (user_id INTEGER NOT NULL DEFAULT 1, video_id TEXT NOT NULL, title TEXT, artist TEXT, thumbnail TEXT, played_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY (user_id, video_id));
+        CREATE TABLE IF NOT EXISTS history (user_id INTEGER NOT NULL DEFAULT 1, video_id TEXT NOT NULL, title TEXT, artist TEXT, thumbnail TEXT, played_at TEXT DEFAULT CURRENT_TIMESTAMP, play_count INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (user_id, video_id));
         CREATE TABLE IF NOT EXISTS local_playlists (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL DEFAULT 1, name TEXT NOT NULL, UNIQUE(user_id, name));
         CREATE TABLE IF NOT EXISTS playlist_items (playlist_id INTEGER, video_id TEXT, title TEXT, artist TEXT, thumbnail TEXT, position INTEGER, PRIMARY KEY (playlist_id, video_id));
         CREATE TABLE IF NOT EXISTS stations (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL DEFAULT 1, name TEXT, seed_id TEXT, seed_title TEXT, seed_artist TEXT, seed_thumb TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
@@ -1052,6 +1619,13 @@ def init_db():
             con.execute("DROP TABLE history")
             con.execute("ALTER TABLE history_v2 RENAME TO history")
 
+        hist_cols = [r[1] for r in con.execute("PRAGMA table_info(history)").fetchall()]
+        if "play_count" not in hist_cols:
+            con.execute("ALTER TABLE history ADD COLUMN play_count INTEGER NOT NULL DEFAULT 1")
+            con.execute("""UPDATE history SET play_count = COALESCE(
+                (SELECT CASE WHEN n > 1 THEN n ELSE 1 END FROM plays WHERE plays.video_id = history.video_id), 1
+            ) WHERE user_id = 1""")
+
         pl_cols = [r[1] for r in con.execute("PRAGMA table_info(local_playlists)").fetchall()]
         if "user_id" not in pl_cols:
             con.execute("""CREATE TABLE IF NOT EXISTS local_playlists_v2 (
@@ -1101,6 +1675,39 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_stations_user ON stations(user_id);
         CREATE INDEX IF NOT EXISTS idx_next_map_user_prev_n ON next_map(user_id, prev_id, n DESC);
         CREATE INDEX IF NOT EXISTS idx_plays_n_last ON plays(n DESC, last_at DESC);
+        CREATE TABLE IF NOT EXISTS podcast_subs (
+            user_id INTEGER NOT NULL DEFAULT 1,
+            browse_id TEXT NOT NULL,
+            title TEXT,
+            author TEXT,
+            thumbnail TEXT,
+            added_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (user_id, browse_id)
+        );
+        CREATE TABLE IF NOT EXISTS podcast_progress (
+            user_id INTEGER NOT NULL DEFAULT 1,
+            video_id TEXT NOT NULL,
+            title TEXT,
+            artist TEXT,
+            thumbnail TEXT,
+            position REAL NOT NULL DEFAULT 0,
+            duration REAL NOT NULL DEFAULT 0,
+            completed INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (user_id, video_id)
+        );
+        CREATE TABLE IF NOT EXISTS live_radio_favs (
+            user_id INTEGER NOT NULL DEFAULT 1,
+            stationuuid TEXT NOT NULL,
+            name TEXT,
+            country TEXT,
+            tags TEXT,
+            favicon TEXT,
+            stream_url TEXT NOT NULL,
+            bitrate INTEGER DEFAULT 0,
+            added_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (user_id, stationuuid)
+        );
         """)
 init_db()
 
@@ -1463,7 +2070,7 @@ SETTINGS: dict = {}
 def _load_settings():
     d = {
         "cache_enabled": True,                 # cache de áudio em disco (pasta cache/)
-        "cache_limit_mb": 512,                 # limite do cache (50–1024)
+        "cache_limit_mb": 512,                 # limite do cache (50–10240)
         "prefetch_next": True,                 # pré-baixa a próxima faixa da fila para o cache
         "race_wave": RACE_WAVE,                # clients em paralelo por onda (1–4)
         "extract_timeout": EXTRACT_TIMEOUT,    # timeout por onda (10–60s)
@@ -1475,6 +2082,9 @@ def _load_settings():
         "pairing_required": False,             # fechadura: só entra quem pareou pelo QR
         "pair_key": "",                        # chave do pareamento; vazia = gera na 1ª necessidade
         "cloudflare_tunnel": False,            # túnel Cloudflare Quick Tunnel (acesso na rua sem abrir portas)
+        "hifi_enabled": False,                 # modo Hi-Fi opcional (Tidal FLAC via API hifi-restapi)
+        "hifi_api_url": "",                    # URL base da API compatível com hifi-restapi
+        "hifi_quality": "LOSSLESS",            # LOSSLESS (16-bit) ou HI_RES_LOSSLESS (24-bit)
         "ejs_needed": None,                    # None = sondagem ainda não decidiu
         "client_ms": {},                       # latência medida por client (ms)
     }
@@ -1586,6 +2196,7 @@ def _base_ydl_opts(ejs: bool | None = None) -> dict:
     opts = {
         "quiet": True,
         "no_warnings": True,
+        "no_color": True,
         "logger": _QuietLogger(),
         "noplaylist": True,
         "skip_download": True,
@@ -2203,6 +2814,11 @@ def _cache_promote(vid: str, tmp: Path, n: int, ct: str,
                    title: str = "", artist: str = "", client: str = "") -> bool:
     """.part completo → arquivo final + meta (atômico)."""
     try:
+        if client != "tidal-hifi":
+            cur = _cache_lookup(vid)
+            if cur and cur.get("client") == "tidal-hifi":
+                tmp.unlink(missing_ok=True)
+                return True
         audio, _ = _cache_paths(vid)
         with _disk_lock:
             os.replace(tmp, audio)
@@ -2349,10 +2965,20 @@ def _serve_from_cache(vid: str, rng):
             should_touch = True
     if should_touch:
         def _touch():
-            m2 = dict(m)
-            m2["at"] = now_t
             try:
-                _cache_write_meta(vid, m2)
+                with _disk_lock:
+                    ap, mp = _cache_paths(vid)
+                    if not ap.is_file():
+                        return
+                    if mp.is_file():
+                        m2 = dict(m)
+                        m2["at"] = now_t
+                        tmp = CACHE_DIR / f"{vid}.{uuid.uuid4().hex[:6]}.mtmp"
+                        tmp.write_text(json.dumps(m2), encoding="utf-8")
+                        os.replace(tmp, mp)
+                    if _use_cache_db():
+                        with db() as con:
+                            con.execute("UPDATE cache_entries SET at=? WHERE video_id=?", (now_t, vid))
             except Exception:
                 pass
         threading.Thread(target=_touch, daemon=True).start()
@@ -2370,6 +2996,11 @@ def _prefetch_audio(vid: str, title: str = "", artist: str = ""):
         if _cache_lookup(vid):
             return
         upstream, data = open_upstream(vid, None)
+        for alt in list((data.get("alts") or []))[:2]:
+            if upstream.status_code < 400:
+                break
+            upstream.close()
+            upstream, data = open_upstream(vid, None, data=data, alt_url=alt)
         if upstream.status_code >= 400:
             st = upstream.status_code
             c = (data or {}).get("client", "")
@@ -2535,21 +3166,53 @@ def open_upstream(video_id: str, range_header, force: bool = False,
         headers.pop("Range", None)
         resp = session.get(target, headers=headers, stream=True,
                            timeout=(5, 30), proxies=proxies)
+    elif resp.status_code == 403 and not range_header:
+        resp.close()
+        headers["Range"] = "bytes=0-"
+        resp = session.get(target, headers=headers, stream=True,
+                           timeout=(5, 30), proxies=proxies)
     return resp, data
 
-def _friendly_error(e: Exception) -> str:
+def _redact(s: str) -> str:
+    """Tira de uma mensagem de erro o que não deve sair do servidor: credenciais de proxy
+    (http://usuario:senha@host) e caminhos locais (pasta do app, dados e home)."""
+    s = re.sub(r"(://)[^/\s:@]+:[^/\s@]+@", r"\1***:***@", str(s))
+    for pth in {str(BASE), str(DATA), str(Path.home())}:
+        if pth and len(pth) > 3:
+            s = s.replace(pth, "<app>").replace(pth.replace("\\", "/"), "<app>")
+    return s
+
+def _is_admin_req(request) -> bool:
+    try:
+        return bool(_current_user(request).get("is_admin"))
+    except Exception:
+        return False
+
+def _friendly_error(e: Exception, admin: bool = False) -> str:
+    """Mensagem de erro para o CLIENTE. O detalhe completo vai para o log do servidor;
+    convidados recebem texto genérico, e só o admin vê o erro (já sem segredos) + dicas
+    de console (pip/cookies/proxy)."""
     s = str(e)
     low = s.lower()
+    print(f"⚠️ erro: {_redact(s)[:300]}")
+    fmt = "requested format" in low or "reloaded" in low
+    bot = "sign in to confirm" in low or "bot" in low
+    if not admin:
+        if fmt:
+            return "O YouTube mudou algo e o servidor precisa atualizar o yt-dlp. Avise o dono do servidor."
+        if bot:
+            return "O YouTube limitou este servidor por enquanto. Tente de novo em alguns minutos."
+        return "Não foi possível processar agora. Tente de novo em instantes."
     extra = ""
-    if "requested format" in low or "reloaded" in low:
+    if fmt:
         extra = ("\n\n💡 O YouTube mudou algo do lado dele e o yt-dlp precisa de uma versão mais nova.\n"
                  "    Resolva com:  pip install -U yt-dlp\n"
                  "    (ou inicie o app com AUTO_UPDATE_YTDLP=1 para atualizar sozinho)")
-    elif "sign in to confirm" in low or "bot" in low:
+    elif bot:
         extra = ("\n\n💡 O YouTube está desconfiando do seu IP. Opções:\n"
                  "    1) USE_COOKIES=1 com um cookies.txt exportado do seu navegador\n"
                  "    2) YT_PROXY=http://host:porta para sair por outro IP")
-    return (s + extra)[:600]
+    return (_redact(s) + extra)[:600]
 
 # ---------- Busca ----------
 SEARCH_LIMIT = 10
@@ -2768,7 +3431,7 @@ def radio(video_id: str, request: Request, known: int = 0):
     try:
         raw_tracks = _pl_pool.submit(_radio_fetch, video_id).result(timeout=75)
     except Exception as e:
-        raise HTTPException(502, _friendly_error(e))
+        raise HTTPException(502, _friendly_error(e, admin=_is_admin_req(request)))
     with _mem_cache_lock:
         _radio_cache[video_id] = (time.time(), raw_tracks)
         if len(_radio_cache) > 100:
@@ -2878,26 +3541,309 @@ def static_app_js():
     return FileResponse(str(f), media_type="application/javascript; charset=utf-8",
                         headers={"Cache-Control": "no-cache"})
 
+@app.get("/static/audio_pro.js", include_in_schema=False)
+def static_audio_pro_js():
+    f = BASE / "static" / "audio_pro.js"
+    if not f.is_file():
+        raise HTTPException(404, "audio_pro.js não encontrado")
+    return FileResponse(str(f), media_type="application/javascript; charset=utf-8",
+                        headers={"Cache-Control": "no-cache"})
+
+@app.get("/static/ws_remote.js", include_in_schema=False)
+def static_ws_remote_js():
+    f = BASE / "static" / "ws_remote.js"
+    if not f.is_file():
+        raise HTTPException(404, "ws_remote.js não encontrado")
+    return FileResponse(str(f), media_type="application/javascript; charset=utf-8",
+                        headers={"Cache-Control": "no-cache"})
+
+@app.get("/static/discover.js", include_in_schema=False)
+def static_discover_js():
+    f = BASE / "static" / "discover.js"
+    if not f.is_file():
+        raise HTTPException(404, "discover.js não encontrado")
+    return FileResponse(str(f), media_type="application/javascript; charset=utf-8",
+                        headers={"Cache-Control": "no-cache"})
+
+# ---------- Podcasts & Rádios Ao Vivo (Opentune-inspired) ----------
+import discover_service
+
+@app.get("/api/podcasts/search")
+def api_podcasts_search(request: Request, q: str = Query(..., min_length=1), limit: int = Query(16, ge=1, le=30)):
+    _check_rate_limit(request, "search")
+    return discover_service.search_podcasts(yt, q, limit)
+
+@app.get("/api/podcasts/show/{browse_id}")
+def api_podcast_show(browse_id: str):
+    if not re.match(r"^[A-Za-z0-9_-]{4,80}$", browse_id or ""):
+        raise HTTPException(400, "browse_id inválido")
+    detail = discover_service.get_podcast_detail(yt, browse_id)
+    if not detail:
+        raise HTTPException(404, "Podcast não encontrado")
+    return detail
+
+@app.get("/api/podcasts/subs")
+def api_podcast_subs(request: Request):
+    u = _current_user(request)
+    with db() as con:
+        rows = con.execute(
+            "SELECT browse_id, title, author, thumbnail, added_at FROM podcast_subs WHERE user_id=? ORDER BY added_at DESC",
+            (u["id"],),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+@app.post("/api/podcasts/subs")
+def api_podcast_sub_add(body: dict, request: Request):
+    u = _current_user(request)
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Corpo inválido")
+    bid = str(body.get("browseId") or "").strip()
+    if not re.match(r"^[A-Za-z0-9_-]{4,80}$", bid):
+        raise HTTPException(400, "browseId inválido")
+    with db() as con:
+        con.execute(
+            "INSERT OR REPLACE INTO podcast_subs (user_id, browse_id, title, author, thumbnail, added_at) VALUES (?,?,?,?,?,CURRENT_TIMESTAMP)",
+            (u["id"], bid, str(body.get("title") or "")[:200], str(body.get("author") or "")[:200], str(body.get("thumbnail") or "")[:500]),
+        )
+    return {"ok": True}
+
+@app.delete("/api/podcasts/subs/{browse_id}")
+def api_podcast_sub_del(browse_id: str, request: Request):
+    u = _current_user(request)
+    with db() as con:
+        con.execute("DELETE FROM podcast_subs WHERE user_id=? AND browse_id=?", (u["id"], browse_id))
+    return {"ok": True}
+
+@app.get("/api/podcasts/progress")
+def api_podcast_progress_list(request: Request):
+    u = _current_user(request)
+    with db() as con:
+        rows = con.execute(
+            "SELECT video_id, title, artist, thumbnail, position, duration, completed, updated_at FROM podcast_progress WHERE user_id=? ORDER BY updated_at DESC LIMIT 50",
+            (u["id"],),
+        ).fetchall()
+    return [
+        {
+            "videoId": r["video_id"],
+            "title": r["title"] or "",
+            "artist": r["artist"] or "",
+            "thumbnail": r["thumbnail"] or "",
+            "position": float(r["position"] or 0),
+            "duration": float(r["duration"] or 0),
+            "completed": bool(r["completed"]),
+            "updatedAt": r["updated_at"],
+            "isPodcast": True,
+        }
+        for r in rows
+    ]
+
+@app.post("/api/podcasts/progress/{video_id}")
+def api_podcast_progress_save(video_id: str, body: dict, request: Request):
+    video_id = _valid_track_id(video_id)
+    u = _current_user(request)
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Corpo inválido")
+    try:
+        pos = max(0.0, float(body.get("position") or 0))
+        dur = max(0.0, float(body.get("duration") or 0))
+    except Exception:
+        raise HTTPException(400, "Valores inválidos")
+    comp = 1 if (body.get("completed") or (dur > 30 and pos >= dur - 15)) else 0
+    with db() as con:
+        con.execute(
+            """INSERT OR REPLACE INTO podcast_progress
+               (user_id, video_id, title, artist, thumbnail, position, duration, completed, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)""",
+            (
+                u["id"], video_id,
+                str(body.get("title") or "")[:200],
+                str(body.get("artist") or "")[:200],
+                str(body.get("thumbnail") or "")[:500],
+                pos, dur, comp,
+            ),
+        )
+    return {"ok": True, "completed": bool(comp)}
+
+@app.get("/api/radios/search")
+def api_radios_search(request: Request, q: str = "", country: str = "BR", tag: str = "", limit: int = Query(30, ge=1, le=60)):
+    _check_rate_limit(request, "search")
+    res = discover_service.search_live_radios(q, country, tag, limit)
+    try:
+        _radio_remember(r.get("streamUrl") for r in (res or []) if isinstance(r, dict))
+    except Exception:
+        pass
+    return res
+
+@app.get("/api/radios/favs")
+def api_radios_favs(request: Request):
+    u = _current_user(request)
+    with db() as con:
+        rows = con.execute(
+            "SELECT stationuuid, name, country, tags, favicon, stream_url, bitrate FROM live_radio_favs WHERE user_id=? ORDER BY added_at DESC",
+            (u["id"],),
+        ).fetchall()
+    return [
+        {
+            "stationuuid": r["stationuuid"],
+            "name": r["name"] or "Rádio",
+            "country": r["country"] or "",
+            "tags": r["tags"] or "",
+            "favicon": r["favicon"] or "",
+            "streamUrl": r["stream_url"],
+            "bitrate": int(r["bitrate"] or 0),
+            "isLiveRadio": True,
+        }
+        for r in rows
+    ]
+
+@app.post("/api/radios/favs")
+def api_radios_fav_add(body: dict, request: Request):
+    u = _current_user(request)
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Corpo inválido")
+    suid = str(body.get("stationuuid") or "").strip()[:64]
+    surl = str(body.get("streamUrl") or "").strip()
+    if not suid or not _is_safe_url(surl):
+        raise HTTPException(400, "Estação ou URL inválida")
+    with db() as con:
+        con.execute(
+            """INSERT OR REPLACE INTO live_radio_favs
+               (user_id, stationuuid, name, country, tags, favicon, stream_url, bitrate, added_at)
+               VALUES (?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)""",
+            (
+                u["id"], suid,
+                str(body.get("name") or "Rádio")[:200],
+                str(body.get("country") or "")[:32],
+                str(body.get("tags") or "")[:120],
+                str(body.get("favicon") or "")[:500],
+                surl[:1000],
+                int(body.get("bitrate") or 0),
+            ),
+        )
+    return {"ok": True}
+
+@app.delete("/api/radios/favs/{stationuuid}")
+def api_radios_fav_del(stationuuid: str, request: Request):
+    u = _current_user(request)
+    with db() as con:
+        con.execute("DELETE FROM live_radio_favs WHERE user_id=? AND stationuuid=?", (u["id"], stationuuid))
+    return {"ok": True}
+
+# URLs de rádio que o PRÓPRIO servidor entregou (busca recente) ou que estão salvas como favoritas.
+# O proxy só abre essas — antes aceitava qualquer URL pública (proxy aberto para convidados).
+_radio_known: dict[str, float] = {}
+_radio_known_lock = threading.Lock()
+_RADIO_KNOWN_TTL = 6 * 3600.0
+_RADIO_KNOWN_MAX = 5000
+
+def _radio_remember(urls) -> None:
+    now = time.time()
+    with _radio_known_lock:
+        if len(_radio_known) > _RADIO_KNOWN_MAX:
+            for k in [k for k, t in _radio_known.items() if now - t > _RADIO_KNOWN_TTL]:
+                _radio_known.pop(k, None)
+            for k in sorted(_radio_known, key=_radio_known.get)[:max(0, len(_radio_known) - _RADIO_KNOWN_MAX // 2)]:
+                _radio_known.pop(k, None)
+        for u in urls:
+            if u:
+                _radio_known[str(u).strip()] = now
+
+def _radio_url_known(url: str) -> bool:
+    with _radio_known_lock:
+        ts = _radio_known.get(url)
+    if ts is not None and time.time() - ts <= _RADIO_KNOWN_TTL:
+        return True
+    try:
+        with db() as con:
+            return con.execute("SELECT 1 FROM live_radio_favs WHERE stream_url=? LIMIT 1", (url,)).fetchone() is not None
+    except Exception:
+        return False
+
+class _GateToken:
+    """Devolve a vaga do semáforo UMA vez, venha o aviso do gerador ou do background."""
+    def __init__(self, sem):
+        self._sem, self._done, self._lock = sem, False, threading.Lock()
+    def release(self):
+        with self._lock:
+            if self._done:
+                return
+            self._done = True
+        self._sem.release()
+
+@app.get("/api/radios/stream")
+def api_radios_stream(request: Request, url: str = Query(..., min_length=8, max_length=1000)):
+    """Proxy SSRF-safe para estações de rádio ao vivo (resolve mixed-content HTTPS e CORS).
+    Só abre URLs conhecidas (busca/favoritas), com rate limit e teto de streams simultâneos."""
+    _check_rate_limit(request, "radio")
+    cur = url.strip()
+    if not _is_safe_url(cur):
+        raise HTTPException(400, "URL de rádio bloqueada por segurança")
+    if not _radio_url_known(cur):
+        raise HTTPException(403, "Estação não reconhecida: busque a rádio de novo ou salve-a nas favoritas.")
+    if not _radio_gate.acquire(blocking=False):
+        raise HTTPException(503, "Muitas rádios abertas agora. Tente de novo em instantes.",
+                            headers={"Retry-After": "5"})
+    token = _GateToken(_radio_gate)
+    try:
+        return _open_radio_stream(cur, token)
+    except BaseException:
+        token.release()
+        raise
+
+def _open_radio_stream(cur: str, token: "_GateToken"):
+    resp = None
+    for _ in range(5):
+        if not _is_safe_url(cur):
+            raise HTTPException(400, "URL de rádio bloqueada por segurança")
+        try:
+            r = requests.get(cur, headers={"User-Agent": UA, "Icy-MetaData": "0"}, stream=True, timeout=(6, 15), allow_redirects=False)
+        except Exception as e:
+            raise HTTPException(502, "Rádio indisponível no momento.")
+        if r.is_redirect or r.status_code in (301, 302, 303, 307, 308):
+            loc = r.headers.get("location")
+            r.close()
+            if not loc:
+                raise HTTPException(502, "Redirecionamento inválido")
+            cur = urllib.parse.urljoin(cur, loc)
+            continue
+        if not r.ok:
+            st_c = r.status_code
+            r.close()
+            raise HTTPException(502, f"Estação retornou HTTP {st_c}")
+        resp = r
+        break
+    if resp is None:
+        raise HTTPException(502, "Muitos redirecionamentos na estação")
+
+    ctype = (resp.headers.get("content-type") or "audio/mpeg").split(";")[0].strip()
+    if not (ctype.startswith("audio/") or ctype in ("application/ogg", "application/octet-stream", "application/vnd.apple.mpegurl")):
+        ctype = "audio/mpeg"
+
+    def _iter_radio():
+        try:
+            for chunk in resp.iter_content(chunk_size=16 * 1024):
+                if chunk:
+                    yield chunk
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+            token.release()
+
+    from starlette.background import BackgroundTask
+    return StreamingResponse(_iter_radio(), media_type=ctype, headers={"Cache-Control": "no-store"},
+                             background=BackgroundTask(token.release))
+
 # ---------- Letras multi-fonte (LRCLIB sincronizada + YouTube Music) ----------
-# 1º LRCLIB (lrclib.net — gratuito, sem chave): letra SIMPLES + SINCRONIZADA (LRC)
-# 2º YouTube Music via ytmusicapi (letra simples) — funciona mesmo sem login
-_lyr_pool = cf.ThreadPoolExecutor(max_workers=2, thread_name_prefix="lyrics")
-_lyr_lock = threading.Lock()
-_lyr_cache = {}          # video_id -> dict|None (None = confirmado sem letras)
-_lyr_inflight = {}       # video_id -> Future (single-flight)
-_lyr_anon = None         # YTMusic anônimo preguiçoso (só criado se o principal falhar)
+from lyrics_service import (
+    LyricsResolver,
+    clean_title_for_lyrics as _clean_title_for_lyrics,
+    lrclib_fetch as _lrclib_fetch,
+)
+
+_lyr_anon = None
 _lyr_anon_lock = threading.Lock()
-
-LRCLIB_UA = "StremMusic/1.0 (player web pessoal)"   # LRCLIB pede identificação do client
-_JUNK_RE = re.compile(
-    r"\((?:[^)]*?(?:official|video|audio|lyrics?|visualizer|hd|hq|4k)[^)]*)\)"
-    r"|\[[^\]]*\]"
-    r"|\((?:feat|ft|prod)\.?\s[^)]*\)", re.I)
-
-def _clean_title_for_lyrics(t: str) -> str:
-    """'Musica (Official Video) [HD]' → 'Musica' — busca no LRCLIB fica muito melhor."""
-    t = _JUNK_RE.sub(" ", t or "")
-    return re.sub(r"\s+", " ", t).strip(" -–—|")
 
 def _anon_lazy():
     global _lyr_anon
@@ -2906,119 +3852,20 @@ def _anon_lazy():
             _lyr_anon = _new_yt()
         return _lyr_anon
 
-def _lrclib_fetch(title: str, artist: str, duration):
-    """Procura no LRCLIB. Devolve (plain, synced) ou None.
-    A duração desempata: recorde com ±2s do áudio ganha bônus grande."""
-    if not title:
-        return None
-    params = {"track_name": title}
-    if artist:
-        params["artist_name"] = artist
-    try:
-        r = requests.get("https://lrclib.net/api/search", params=params,
-                         headers={"User-Agent": LRCLIB_UA}, timeout=8)
-        if r.status_code != 200:
-            return None
-        recs = r.json() or []
-    except Exception:
-        return None
-    if not recs:
-        return None
-    def score(rec):
-        s = 0.0
-        if rec.get("syncedLyrics"):
-            s += 2.0
-        if rec.get("plainLyrics"):
-            s += 0.5
-        try:
-            if duration and rec.get("duration"):
-                d = abs(float(rec["duration"]) - float(duration))
-                if d < 2:
-                    s += 3.0
-                elif d < 6:
-                    s += 1.0
-                elif d > 25:
-                    s -= 2.0
-        except Exception:
-            pass
-        return s
-    recs.sort(key=score, reverse=True)
-    best = recs[0]
-    if score(best) <= 0:
-        return None
-    return ((best.get("plainLyrics") or "").strip() or None,
-            (best.get("syncedLyrics") or "").strip() or None)
-
-def _ytm_lyrics_fetch(video_id: str):
-    """get_watch_playlist devolve o browseId da letra; get_lyrics devolve o texto."""
-    def _try(inst):
-        try:
-            watch = inst.get_watch_playlist(videoId=video_id)
-            bid = (watch or {}).get("lyrics")
-            if not bid:
-                return None
-            d = inst.get_lyrics(bid) or {}
-            return (d.get("lyrics") or "").strip() or None
-        except Exception:
-            return None
-    for inst in (yt, _anon_lazy()):   # principal e, na falha, anônima compartilhada
-        txt = _try(inst)
-        if txt:
-            return txt
-    return None
-
-def _lyrics_fetch(video_id: str, title: str = "", artist: str = "", duration=None):
-    """Multi-fonte: LRCLIB (com LRC sincronizada) → YouTube Music.
-    Devolve {source, lyrics, synced} ou None."""
-    title = _clean_title_for_lyrics(title)
-    artist = (artist or "").split(",")[0].strip()   # "A, B" → só o artista principal
-    if title:
-        got = _lrclib_fetch(title, artist, duration)
-        if got and (got[0] or got[1]):
-            plain, synced = got
-            return {"source": "LRCLIB", "lyrics": plain or synced, "synced": synced or None}
-    txt = _ytm_lyrics_fetch(video_id)
-    if txt:
-        return {"source": "YouTube Music", "lyrics": txt, "synced": None}
-    return None
+_lyrics_resolver = LyricsResolver(lambda: (yt, _anon_lazy))
 
 @app.get("/api/lyrics/{video_id}")
 def lyrics(video_id: str, title: str = "", artist: str = "", duration: float = 0):
     if not VID_RE.match(video_id):
         raise HTTPException(400, "video_id inválido")
-    # sem título enviado pelo frontend? tenta o meta guardado pelo stream/prefetch
     if not title:
         m = _cache_lookup(video_id)
         if m:
             title, artist = m.get("title") or "", m.get("artist") or ""
-    with _lyr_lock:
-        if video_id in _lyr_cache:
-            cached = _lyr_cache[video_id]
-            if cached is None:
-                raise HTTPException(404, "Sem letras disponíveis para esta faixa.")
-            return {**cached, "cached": True}
-        fut = _lyr_inflight.get(video_id)
-        if fut is None:
-            fut = _lyr_pool.submit(_lyrics_fetch, video_id, title, artist, duration or None)
-            _lyr_inflight[video_id] = fut
-    timed_out = False
-    try:
-        res = fut.result(timeout=45)
-    except Exception:
-        res = None
-        timed_out = True   # timeout/rede: não grava "sem letras" — a busca pode dar certo depois
-    finally:
-        with _lyr_lock:
-            _lyr_inflight.pop(video_id, None)
-            if len(_lyr_cache) > 200:
-                # descarta as mais antigas por inserção (dict preserva ordem)
-                for k_old in list(_lyr_cache)[:100]:
-                    _lyr_cache.pop(k_old, None)
-            if not timed_out:
-                _lyr_cache[video_id] = res
+    res, from_cache = _lyrics_resolver.resolve(video_id, title, artist, duration or None)
     if res is None:
         raise HTTPException(404, "Sem letras disponíveis para esta faixa.")
-    return {**res, "cached": False}
+    return {**res, "cached": from_cache}
 
 @app.get("/", response_class=HTMLResponse)
 def index():
@@ -3093,7 +3940,7 @@ def artist_tracks(request: Request, id: str = "", name: str = ""):
         try:
             info = _search_pool.submit(_fetch, f"ytsearch{ARTIST_LIMIT}:{name}", ARTIST_LIMIT).result(timeout=60)
         except Exception as e:
-            raise HTTPException(502, _friendly_error(e))
+            raise HTTPException(502, _friendly_error(e, admin=_is_admin_req(request)))
     seen, tracks = set(), []
     for e in (info or {}).get("entries") or []:
         t = _flat_track(e)
@@ -3120,14 +3967,18 @@ def resolve(video_id: str, request: Request, title: str = "", artist: str = ""):
     _check_rate_limit(request, "stream")
     if not VID_RE.match(video_id):
         raise HTTPException(400, "video_id inválido")
+    if not _resolve_gate.acquire(blocking=False):
+        return {"url": None, "cached": False}     # servidor cheio: pré-aquecimento é opcional
     try:
         data = get_stream_data(video_id)
     except Exception as e:
         # Pré-aquecimento da próxima faixa: falhar aqui NÃO é erro do usuário —
         # devolve 200 com url nula em vez de 502 (log limpo; o play real, no
         # /api/stream, resolve na hora porque lá urgent=True ignora cooldown).
-        print(f"ℹ️ pré-aquecimento de {video_id} adiado: {str(e)[:120]}")
+        print(f"ℹ️ pré-aquecimento de {video_id} adiado: {_redact(str(e))[:120]}")
         return {"url": None, "cached": False}
+    finally:
+        _resolve_gate.release()
     hit = _cache_lookup(video_id)
     if SETTINGS.get("cache_enabled") and SETTINGS.get("prefetch_next", True):
         if hit:
@@ -3228,45 +4079,51 @@ def stream(video_id: str, request: Request):
             u, d = open_upstream(video_id, rng, data=d, alt_url=alt)
         return u, d
 
+    # Teto de extrações simultâneas: cada uma segura 1 das 40 threads do pool padrão por até
+    # ~60s; sem teto, poucas pessoas trocando de faixa congelavam favoritos/histórico/playlists.
+    _gate = _acquire_extract_gate()
     try:
-        # No retry (?r= do frontend) evita DE CARA os clients que acabaram de
-        # devolver 403 neste vídeo: sem isso o retry repetia o MESMO client
-        # queimado (extração inteira de novo + 403 de novo = ~17s perdidos).
-        upstream, data = open_upstream(video_id, rng, ignore_cooldown=retry, urgent=True,
-                                       avoid=_bad_clients_for(video_id) if retry else ())
+        try:
+            # No retry (?r= do frontend) evita DE CARA os clients que acabaram de
+            # devolver 403 neste vídeo: sem isso o retry repetia o MESMO client
+            # queimado (extração inteira de novo + 403 de novo = ~17s perdidos).
+            upstream, data = open_upstream(video_id, rng, ignore_cooldown=retry, urgent=True,
+                                           avoid=_bad_clients_for(video_id) if retry else ())
 
-        # Escada de contorno pós-403:
-        # 1) formato ALTERNATIVO da MESMA extração — o SABR às vezes trava só um itag
-        upstream, data = _try_alts(upstream, data, max_alts=2)
+            # Escada de contorno pós-403:
+            # 1) formato ALTERNATIVO da MESMA extração — o SABR às vezes trava só um itag
+            upstream, data = _try_alts(upstream, data, max_alts=2)
 
-        # 2) troca de client percorrendo TODOS os clients disponíveis (não só 1 troca)
-        max_swaps = max(1, len(_clients_full()))
-        for _ in range(max_swaps):
-            if upstream.status_code < 400:
-                break
-            st = upstream.status_code
-            upstream.close()
-            _note_fail(data, st)
-            avoid_now = tried_set | _bad_clients_for(video_id)
-            if len(avoid_now) >= len(_clients_full()):
-                break
-            print(f"⚠️ HTTP {st} no stream de {video_id} (client {data.get('client')}), trocando de client...")
-            upstream, data = open_upstream(video_id, rng, force=True,
-                                           avoid=avoid_now, urgent=True)
-            upstream, data = _try_alts(upstream, data, max_alts=1)
+            # 2) troca de client percorrendo TODOS os clients disponíveis (não só 1 troca)
+            max_swaps = max(1, len(_clients_full()))
+            for _ in range(max_swaps):
+                if upstream.status_code < 400:
+                    break
+                st = upstream.status_code
+                upstream.close()
+                _note_fail(data, st)
+                avoid_now = tried_set | _bad_clients_for(video_id)
+                if len(avoid_now) >= len(_clients_full()):
+                    break
+                print(f"⚠️ HTTP {st} no stream de {video_id} (client {data.get('client')}), trocando de client...")
+                upstream, data = open_upstream(video_id, rng, force=True,
+                                               avoid=avoid_now, urgent=True)
+                upstream, data = _try_alts(upstream, data, max_alts=1)
 
-        # 3) última cartada no servidor: o 403 do googlevideo costuma ser transitório —
-        #    pausa curta e extração novinha sem evitar ninguém
-        if upstream.status_code >= 400:
-            st = upstream.status_code
-            upstream.close()
-            _note_fail(data, st)
-            print(f"⚠️ HTTP {st} de novo em {video_id} (client {data.get('client')}); pausa de 2s e última tentativa...")
-            time.sleep(2.0)
-            upstream, data = open_upstream(video_id, rng, force=True,
-                                           ignore_cooldown=True, urgent=True)
-    except Exception as e:
-        raise HTTPException(502, _friendly_error(e))
+            # 3) última cartada no servidor: o 403 do googlevideo costuma ser transitório —
+            #    pausa curta e extração novinha sem evitar ninguém
+            if upstream.status_code >= 400:
+                st = upstream.status_code
+                upstream.close()
+                _note_fail(data, st)
+                print(f"⚠️ HTTP {st} de novo em {video_id} (client {data.get('client')}); pausa de 2s e última tentativa...")
+                time.sleep(2.0)
+                upstream, data = open_upstream(video_id, rng, force=True,
+                                               ignore_cooldown=True, urgent=True)
+        except Exception as e:
+            raise HTTPException(502, _friendly_error(e, admin=_is_admin_req(request)))
+    finally:
+        _gate.release()
 
     if upstream.status_code >= 400:
         st = upstream.status_code
@@ -3283,10 +4140,14 @@ def stream(video_id: str, request: Request):
                 _count_play(video_id)
                 _smart_warm_after(video_id, user_id=uid)
             return RedirectResponse(url, status_code=302)
-        extra = ("\n\n💡 O YouTube recusou o áudio nos clients disponíveis.\n"
-                 "    Se persistir: USE_COOKIES=1 com um cookies.txt do navegador,"
-                 " ou rode `pip install -U yt-dlp`.") if st in (403, 410) else ""
-        raise HTTPException(502, f"Upstream HTTP {st} (clients tentados: {', '.join(tried) or (data or {}).get('client')}).{extra}")
+        tried_txt = ', '.join(tried) or (data or {}).get('client')
+        print(f"⚠️ {video_id}: upstream HTTP {st} (clients tentados: {tried_txt})")
+        if _is_admin_req(request):
+            extra = ("\n\n💡 O YouTube recusou o áudio nos clients disponíveis.\n"
+                     "    Se persistir: USE_COOKIES=1 com um cookies.txt do navegador,"
+                     " ou rode `pip install -U yt-dlp`.") if st in (403, 410) else ""
+            raise HTTPException(502, f"Upstream HTTP {st} (clients tentados: {tried_txt}).{extra}")
+        raise HTTPException(502, "O YouTube recusou este áudio agora. Tente de novo em instantes.")
 
     _record_cdn_ok((data or {}).get("client", ""))
 
@@ -3374,7 +4235,7 @@ def _apply_settings(data: dict) -> list:
         except Exception:
             return None
     for key in ("cache_enabled", "prefetch_next", "force_ipv4", "use_cookies",
-                "smart_cache", "learn_next", "cloudflare_tunnel"):   # (fix glm: o zcode tinha deixado os
+                "smart_cache", "learn_next", "cloudflare_tunnel", "hifi_enabled"):   # (fix glm: o zcode tinha deixado os
         # interruptores do cache inteligente SEM caminho de escrita — a UI mudava
         # e o app ignorava, porque _cache_evict/learn_next lêm mas ninguém gravava)
         if key in data:
@@ -3407,6 +4268,18 @@ def _apply_settings(data: dict) -> list:
             errs.append("mp3_quality deve ser 128, 192 ou 320")
         else:
             SETTINGS["mp3_quality"] = q
+    if "hifi_api_url" in data:
+        raw_u = str(data["hifi_api_url"] or "").strip().rstrip("/")
+        if raw_u and not re.match(r"^https?://[^\s]{3,490}$", raw_u, re.IGNORECASE):
+            errs.append("hifi_api_url deve começar com http:// ou https://")
+        else:
+            SETTINGS["hifi_api_url"] = raw_u
+    if "hifi_quality" in data:
+        hq = str(data["hifi_quality"] or "").strip().upper()
+        if hq not in ("LOSSLESS", "HI_RES_LOSSLESS"):
+            errs.append("hifi_quality deve ser LOSSLESS ou HI_RES_LOSSLESS")
+        else:
+            SETTINGS["hifi_quality"] = hq
     _save_settings()
     _cache_evict()   # se o limite caiu, os mais antigos saem agora
     return errs
@@ -3422,6 +4295,107 @@ def update_settings(data: dict, request: Request):
     pub_settings = dict(SETTINGS)
     pub_settings.pop("pair_key", None)
     return {"ok": True, "settings": pub_settings}
+
+# ---------- Hi-Fi / Tidal FLAC (upgrade em segundo plano com fallback YouTube) ----------
+_hifi_inflight_lock = threading.Lock()
+_hifi_inflight: set[str] = set()
+
+@app.post("/api/hifi/test")
+def hifi_test_connection(data: dict, request: Request):
+    _require_admin(request)
+    import hifi_service
+    api_url = str((data or {}).get("hifi_api_url") or SETTINGS.get("hifi_api_url") or "").strip().rstrip("/")
+    if not api_url or not re.match(r"^https?://[^\s]{3,490}$", api_url, re.IGNORECASE):
+        raise HTTPException(400, "Informe uma URL http:// ou https:// válida")
+    tr = hifi_service.search_tidal_track(api_url, "Bohemian Rhapsody", "Queen", timeout=6.0)
+    if not tr:
+        return {"ok": False, "detail": "API não respondeu ou não retornou faixas"}
+    return {"ok": True, "sample": tr}
+
+@app.post("/api/hifi/upgrade/{video_id}")
+def hifi_upgrade_track(video_id: str, request: Request, data: dict | None = None):
+    _current_user(request)
+    if not VID_RE.match(video_id):
+        raise HTTPException(400, "video_id inválido")
+    if not SETTINGS.get("hifi_enabled"):
+        return {"ok": False, "fallback": "youtube", "reason": "Modo Hi-Fi desativado"}
+    api_url = str(SETTINGS.get("hifi_api_url") or "").strip().rstrip("/")
+    if not api_url:
+        return {"ok": False, "fallback": "youtube", "reason": "URL da API Hi-Fi não configurada"}
+
+    existing = _cache_lookup(video_id)
+    if existing and existing.get("client") == "tidal-hifi":
+        return {
+            "ok": True,
+            "upgraded": True,
+            "already_hifi": True,
+            "source": "tidal-hifi",
+            "content_type": existing.get("content_type") or "audio/flac",
+            "size_bytes": int(existing.get("size") or 0),
+        }
+
+    with _hifi_inflight_lock:
+        if video_id in _hifi_inflight:
+            return {"ok": False, "fallback": "youtube", "reason": "upgrade já em andamento"}
+        _hifi_inflight.add(video_id)
+
+    tmp = CACHE_DIR / f"{video_id}.hifi.{uuid.uuid4().hex[:8]}.part"
+    try:
+        import hifi_service
+        body = data if isinstance(data, dict) else {}
+        title = str(body.get("title") or request.query_params.get("title") or "").strip()
+        artist = str(body.get("artist") or request.query_params.get("artist") or "").strip()
+        if not title and existing:
+            title = str(existing.get("title") or "")
+            artist = str(existing.get("artist") or "")
+        if not title:
+            return {"ok": False, "fallback": "youtube", "reason": "título ausente para busca Hi-Fi"}
+
+        tr = hifi_service.search_tidal_track(api_url, title, artist, timeout=8.0)
+        if not tr:
+            return {"ok": False, "fallback": "youtube", "reason": "faixa não encontrada no Tidal"}
+
+        quality = str(SETTINGS.get("hifi_quality") or "LOSSLESS").upper()
+        manifest = hifi_service.fetch_tidal_manifest(api_url, tr["id"], quality=quality, timeout=10.0)
+        if not manifest:
+            return {"ok": False, "fallback": "youtube", "reason": "manifesto DASH/FLAC indisponível"}
+
+        ok, ct_or_err = hifi_service.download_hifi_to_file(manifest, tmp, timeout=60.0)
+        if not ok or not tmp.is_file():
+            return {"ok": False, "fallback": "youtube", "reason": ct_or_err}
+
+        size = tmp.stat().st_size
+        # Sucesso no Tidal: remove o cache antigo do YouTube e promove o FLAC do Tidal
+        _cache_delete(video_id)
+        if not _cache_promote(
+            video_id,
+            tmp,
+            size,
+            ct_or_err,
+            title=tr.get("title") or title,
+            artist=tr.get("artist") or artist,
+            client="tidal-hifi",
+        ):
+            return {"ok": False, "fallback": "youtube", "reason": "falha ao promover cache FLAC"}
+
+        print(f"💿 Hi-Fi FLAC: {video_id} substituído pelo Tidal ({round(size / 1048576, 1)} MB)")
+        return {
+            "ok": True,
+            "upgraded": True,
+            "already_hifi": False,
+            "source": "tidal-hifi",
+            "content_type": ct_or_err,
+            "size_bytes": size,
+            "tidal_title": tr.get("title") or title,
+            "tidal_artist": tr.get("artist") or artist,
+        }
+    finally:
+        with _hifi_inflight_lock:
+            _hifi_inflight.discard(video_id)
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
 
 # ---------- Cache local (painel Config) ----------
 @app.get("/api/cache/stats")
@@ -3716,12 +4690,76 @@ def add_history(video_id: str, request: Request, title: str = "", artist: str = 
     video_id = _valid_track_id(video_id)
     u = _current_user(request)
     with db() as con:
-        con.execute("INSERT OR REPLACE INTO history (user_id, video_id, title, artist, thumbnail, played_at) VALUES (?,?,?,?,?,CURRENT_TIMESTAMP)",
+        con.execute("""INSERT INTO history (user_id, video_id, title, artist, thumbnail, played_at, play_count)
+                       VALUES (?,?,?,?,?,CURRENT_TIMESTAMP,1)
+                       ON CONFLICT(user_id, video_id) DO UPDATE SET
+                           title = COALESCE(NULLIF(excluded.title, ''), history.title),
+                           artist = COALESCE(NULLIF(excluded.artist, ''), history.artist),
+                           thumbnail = COALESCE(NULLIF(excluded.thumbnail, ''), history.thumbnail),
+                           played_at = CURRENT_TIMESTAMP,
+                           play_count = CASE WHEN COALESCE(history.play_count, 1) >= 1 THEN history.play_count + 1 ELSE 2 END""",
                     (u["id"], video_id, title, artist, thumbnail))
         if title:
             con.execute("UPDATE next_map SET title=?, artist=?, thumbnail=? WHERE user_id=? AND next_id=? AND (title IS NULL OR title='')",
                         (title, artist, thumbnail, u["id"], video_id))
     return {"ok": True}
+
+@app.get("/api/stats")
+def get_user_stats(request: Request, limit: int = Query(5, ge=1, le=20)):
+    u = _current_user(request)
+    uid = u["id"]
+    with db() as con:
+        totals = con.execute(
+            """SELECT COUNT(*) AS unique_tracks,
+                      COALESCE(SUM(CASE WHEN COALESCE(play_count, 1) > 1 THEN play_count ELSE 1 END), 0) AS total_plays,
+                      COUNT(DISTINCT CASE WHEN TRIM(COALESCE(artist, '')) != '' THEN LOWER(TRIM(artist)) END) AS unique_artists
+               FROM history WHERE user_id=?""",
+            (uid,)
+        ).fetchone()
+        fav_c = con.execute("SELECT COUNT(*) AS c FROM favorites WHERE user_id=?", (uid,)).fetchone()["c"]
+        top_t_rows = con.execute(
+            """SELECT video_id, title, artist, thumbnail, played_at,
+                      (CASE WHEN COALESCE(play_count, 1) > 1 THEN play_count ELSE 1 END) AS plays
+               FROM history
+               WHERE user_id=?
+               ORDER BY plays DESC, played_at DESC
+               LIMIT ?""",
+            (uid, limit)
+        ).fetchall()
+        top_a_rows = con.execute(
+            """SELECT TRIM(artist) AS artist_name,
+                      SUM(CASE WHEN COALESCE(play_count, 1) > 1 THEN play_count ELSE 1 END) AS plays,
+                      COUNT(*) AS tracks,
+                      MAX(thumbnail) AS thumbnail
+               FROM history
+               WHERE user_id=? AND TRIM(COALESCE(artist, '')) != ''
+               GROUP BY LOWER(TRIM(artist))
+               ORDER BY plays DESC, tracks DESC, MAX(played_at) DESC
+               LIMIT ?""",
+            (uid, limit)
+        ).fetchall()
+    top_tracks = []
+    for r in top_t_rows:
+        item = track_row(r)
+        item["plays"] = int(r["plays"] or 1)
+        top_tracks.append(item)
+    top_artists = [
+        {
+            "artist": r["artist_name"],
+            "plays": int(r["plays"] or 0),
+            "tracks": int(r["tracks"] or 0),
+            "thumbnail": r["thumbnail"] or "",
+        }
+        for r in top_a_rows
+    ]
+    return {
+        "total_plays": int(totals["total_plays"] or 0),
+        "unique_tracks": int(totals["unique_tracks"] or 0),
+        "unique_artists": int(totals["unique_artists"] or 0),
+        "favorites_count": int(fav_c or 0),
+        "top_tracks": top_tracks,
+        "top_artists": top_artists,
+    }
 
 @app.delete("/api/history")
 def clear_history(request: Request):
@@ -3789,7 +4827,7 @@ def smart_next(video_id: str, request: Request, limit: int = Query(8, ge=1, le=2
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(500, _friendly_error(e))
+        raise HTTPException(500, _friendly_error(e, admin=_is_admin_req(request)))
     return {"seed": video_id, "tracks": out}
 
 # ---------- Playlists locais (isoladas por usuário) ----------
@@ -4090,7 +5128,7 @@ def get_yt_playlist(request: Request, url: str = Query(..., min_length=3)):
             raise HTTPException(429, "O YouTube limitou temporariamente as requisições deste servidor (verificação anti-bot). "
                                      "Aguarde alguns minutos ou adicione cookies.txt no painel.")
         else:
-            raise HTTPException(400, _friendly_error(e))
+            raise HTTPException(400, _friendly_error(e, admin=_is_admin_req(request)))
 
     if not data.get("tracks"):
         raise HTTPException(404, "A playlist foi encontrada, mas não contém faixas públicas disponíveis.")
@@ -4116,17 +5154,44 @@ def _prune_pl_jobs():
         while len(_pl_jobs) > 12:
             _pl_jobs.pop(next(iter(_pl_jobs)), None)
 
+def _job_snapshot(job: dict) -> dict:
+    snap = {k: job.get(k) for k in ("id", "status", "total", "done", "failed", "current", "folder")}
+    snap["errors"] = list(job.get("errors") or [])[-10:]
+    return snap
+
+def _ws_emit_job(job: dict):
+    uid = int(job.get("user_id") or 0)
+    loop = _ws_loop
+    if uid <= 0 or loop is None or loop.is_closed():
+        return
+    payload = {"type": "job_progress", "job": _job_snapshot(job)}
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    try:
+        if running is loop:
+            loop.create_task(_ws_hub.send_user(uid, payload))
+        else:
+            asyncio.run_coroutine_threadsafe(_ws_hub.send_user(uid, payload), loop)
+    except Exception:
+        pass
+
 def _run_pl_download(job: dict, folder: Path, tracks: list):
     """Baixa as faixas UMA POR VEZ na subpasta (gentil com o YouTube, status no job)."""
     folder.mkdir(parents=True, exist_ok=True)
     job["folder"] = str(folder.relative_to(DATA))
+    job["status"] = "baixando…"
+    _ws_emit_job(job)
     for i, t in enumerate(tracks):
         if job.get("cancel"):
             job["status"] = "cancelada"
+            _ws_emit_job(job)
             return
         vid = str(t.get("videoId") or "")
         name = t.get("title") or vid
         job["current"] = f"{i + 1}/{len(tracks)} · {name}"
+        _ws_emit_job(job)
         if not VID_RE.match(vid):
             job["failed"] += 1
             job["errors"].append(f"{name}: id inválido")
@@ -4139,28 +5204,35 @@ def _run_pl_download(job: dict, folder: Path, tracks: list):
         job["done"] += 1
         if len(job["errors"]) > 40:
             del job["errors"][:-40]
+        _ws_emit_job(job)
     job["status"] = "cancelada" if job.get("cancel") else ("concluída" if not job["failed"] else "concluída com erros")
+    _ws_emit_job(job)
 
 def _pl_download_thread(job: dict, pid: str, tracks, folder_name: str):
     if job.get("cancel"):
         job["status"] = "cancelada"
+        _ws_emit_job(job)
         return
     try:
         if not tracks:   # frontend não mandou a lista → busca flat agora
             job["status"] = "buscando faixas…"
+            _ws_emit_job(job)
             data = _pl_fetch_flat(pid)
             tracks = data["tracks"]
             folder_name = folder_name or data["title"]
             job["total"] = len(tracks)
+            _ws_emit_job(job)
         if not tracks:
             job["status"] = "erro"
             job["errors"].append("playlist veio vazia")
+            _ws_emit_job(job)
             return
         folder = DL_DIR / "playlists" / _pl_safe_folder(folder_name or f"Playlist {pid}")
         _run_pl_download(job, folder, tracks)
     except Exception as e:
         job["status"] = "erro"
         job["errors"].append(str(e)[:200])
+        _ws_emit_job(job)
 
 @app.post("/api/ytplaylist/download")
 def ytplaylist_download(body: dict, request: Request):
@@ -4182,6 +5254,7 @@ def ytplaylist_download(body: dict, request: Request):
     _prune_pl_jobs()
     with _pl_jobs_lock:
         _pl_jobs[jid] = job
+    _ws_emit_job(job)
     _pl_dl_pool.submit(_pl_download_thread, job, pid, tracks, str(body.get("folder") or ""))
     return {"ok": True, "jobId": jid}
 
@@ -4194,8 +5267,7 @@ def ytplaylist_job(jid: str, request: Request):
             raise HTTPException(404, "job não encontrado")
         if job.get("user_id") not in (None, u["id"]) and not u.get("is_admin"):
             raise HTTPException(403, "Acesso negado a este job")
-        snap = {k: job.get(k) for k in ("id", "status", "total", "done", "failed", "current", "folder")}
-        snap["errors"] = list(job.get("errors") or [])[-10:]
+        snap = _job_snapshot(job)
     return snap
 
 @app.post("/api/ytplaylist/job/{jid}/cancel")
@@ -4208,6 +5280,7 @@ def ytplaylist_job_cancel(jid: str, request: Request):
         if job.get("user_id") not in (None, u["id"]) and not u.get("is_admin"):
             raise HTTPException(403, "Acesso negado a este job")
         job["cancel"] = True
+    _ws_emit_job(job)
     return {"ok": True}
 
 @app.post("/api/playlists/{pid}/download")
@@ -4229,6 +5302,7 @@ def download_saved_playlist(pid: int, request: Request):
     _prune_pl_jobs()
     with _pl_jobs_lock:
         _pl_jobs[jid] = job
+    _ws_emit_job(job)
     _pl_dl_pool.submit(_pl_download_thread, job, "", tracks, pl["name"])
     return {"ok": True, "jobId": jid, "total": len(tracks)}
 
@@ -4385,7 +5459,7 @@ def download(video_id: str, request: Request, title: str = Query("")):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(500, _friendly_error(e))
+        raise HTTPException(500, _friendly_error(e, admin=_is_admin_req(request)))
 
 @app.get("/api/downloads")
 def list_downloads():
@@ -4517,308 +5591,19 @@ def delete_download_folder_file(folder: str, name: str, request: Request):
     return {"ok": True, "indexed": n}
 
 # ---------- Suas músicas (upload de arquivos de FORA do YouTube) ----------
-# UP_RE e UP_DIR já definidos na seção de cache/id acima (evita duplicação).
-UP_EXT = {".mp3", ".m4a", ".mp4", ".opus", ".ogg", ".oga", ".flac", ".wav", ".webm"}
-UP_MAX_MB = 300
-
-# ---------- Metadados online (Deezer + iTunes — grátis, sem chave) ----------
-def _deezer_guess(title: str, artist: str = "", limit: int = 5) -> list:
-    """Deezer Search API: ótima cobertura de música BR e manda a DURAÇÃO,
-    que usamos pra conferir se o resultado é a mesma faixa do arquivo."""
-    q = " ".join(x for x in [(artist or "").split(",")[0].strip(), (title or "").strip()] if x)
-    if len(q) < 2:
-        return []
-    try:
-        r = requests.get("https://api.deezer.com/search",
-                         params={"q": q, "limit": max(1, limit)}, timeout=8)
-        out = []
-        for it in (r.json() or {}).get("data") or []:
-            al = it.get("album") or {}
-            out.append({"title": it.get("title") or "",
-                        "artist": (it.get("artist") or {}).get("name") or "",
-                        "album": al.get("title") or "",
-                        "art_url": al.get("cover_big") or al.get("cover_medium") or "",
-                        "year": 0, "dur": float(it.get("duration") or 0), "src": "deezer"})
-        return out[:limit]
-    except Exception:
-        return []
-
-def _itunes_guess(title: str, artist: str = "", limit: int = 5) -> list:
-    """Procura capa/artista/álbum/ano oficiais pelo título (e artista se houver).
-    Falha de rede ou nada encontrado → lista vazia (nunca derruba o upload)."""
-    q = " ".join(x for x in [(artist or "").split(",")[0].strip(), (title or "").strip()] if x)
-    if len(q) < 2:
-        return []
-    try:
-        r = requests.get("https://itunes.apple.com/search",
-                         params={"term": q, "entity": "song", "media": "music",
-                                 "country": "BR", "limit": max(1, limit)},
-                         timeout=8)
-        out = []
-        for it in (r.json() or {}).get("results") or []:
-            art = (it.get("artworkUrl100") or "").replace("100x100bb", "600x600bb")
-            ym = re.search(r"(\d{4})", it.get("releaseDate") or "")
-            out.append({"title": it.get("trackName") or "",
-                        "artist": it.get("artistName") or "",
-                        "album": it.get("collectionName") or "",
-                        "art_url": art,
-                        "year": int(ym.group(1)) if ym else 0,
-                        "dur": round((it.get("trackTimeMillis") or 0) / 1000, 1),
-                        "src": "itunes"})
-        return out[:limit]
-    except Exception:
-        return []
-
-def _meta_candidates(title: str, artist: str = "", dur: float = 0.0) -> list:
-    """Deezer + iTunes juntos, dedup por título+artista. Com a duração do
-    arquivo, o candidato mais parecido (±8s) vai pra frente — evita adotar
-    a música errada com o mesmo nome."""
-    cands = []
-    for src in (_deezer_guess, _itunes_guess):
-        try:
-            cands.extend(src(title, artist))
-        except Exception:
-            pass
-    if dur:
-        cands.sort(key=lambda c: abs((c.get("dur") or 0) - dur))
-    seen, out = set(), []
-    for c in cands:
-        k = (c["title"].lower(), c["artist"].lower())
-        if k in seen:
-            continue
-        seen.add(k)
-        out.append(c)
-    return out
-
-def _is_safe_url(url: str) -> bool:
-    try:
-        p = urllib.parse.urlparse(url)
-        if p.scheme not in ("https", "http"):
-            return False
-        hostname = p.hostname
-        if not hostname or hostname.lower() in ("localhost", "127.0.0.1", "::1"):
-            return False
-        try:
-            ip = ipaddress.ip_address(hostname)
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or not ip.is_global:
-                return False
-        except ValueError:
-            addr_info = socket.getaddrinfo(hostname, None)
-            for item in addr_info:
-                ip_str = item[4][0]
-                ip = ipaddress.ip_address(ip_str)
-                if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or not ip.is_global:
-                    return False
-        return True
-    except Exception:
-        return False
-
-def _dl_art(url: str):
-    """Baixa a capa (JPEG). Protegido contra SSRF (inclusive redirects) e com limite de 5MB."""
-    cur = str(url or "").strip()
-    if not cur:
-        return None
-    try:
-        for _ in range(4):
-            if not _is_safe_url(cur):
-                return None
-            with requests.get(cur, timeout=8, stream=True, allow_redirects=False) as r:
-                if r.is_redirect or r.status_code in (301, 302, 303, 307, 308):
-                    loc = r.headers.get("location")
-                    if not loc:
-                        return None
-                    cur = urllib.parse.urljoin(cur, loc)
-                    continue
-                if not r.ok:
-                    return None
-                content = b""
-                for chunk in r.iter_content(chunk_size=64 * 1024):
-                    content += chunk
-                    if len(content) > 5 * 1024 * 1024:
-                        return None
-                if content[:3] == b"\xff\xd8\xff":
-                    return content
-                return None
-    except Exception:
-        pass
-    return None
-
-def _up_write_tags(p: Path, title: str = "", artist: str = "", album: str = "",
-                   art: bytes | None = None, year: int = 0, genre: str = "") -> bool:
-    """Grava título/artista/álbum/ano/gênero/capa DENTRO do arquivo (sobrevive
-    fora do app). Cada formato do seu jeito; falha de tag não é erro — o banco fica certo."""
-    ok = False
-    try:
-        from mutagen import File as MFile
-        m = MFile(str(p), easy=True)
-        if m is not None:
-            if title:
-                m["title"] = [title]
-            if artist:
-                m["artist"] = [artist]
-            if album:
-                m["album"] = [album]
-            if year:
-                m["date"] = [str(year)]
-            if genre:
-                m["genre"] = [genre]
-            m.save()
-            ok = True
-    except Exception:
-        pass
-    if not art:
-        return ok
-    ext = p.suffix.lower()
-    try:
-        if ext == ".mp3":
-            from mutagen.id3 import ID3, APIC
-            tags = ID3(str(p))
-            tags.delall("APIC")
-            tags.add(APIC(encoding=3, mime="image/jpeg", type=3, data=art))
-            tags.save()
-            ok = True
-        elif ext in (".m4a", ".mp4", ".aac"):
-            from mutagen.mp4 import MP4, MP4Cover
-            mp4 = MP4(str(p))
-            mp4.tags["covr"] = [MP4Cover(art, imageformat=MP4Cover.FORMAT_JPEG)]
-            mp4.save()
-            ok = True
-        elif ext == ".flac":
-            from mutagen.flac import Picture
-            fl = MFile(str(p))
-            if fl is not None and hasattr(fl, "pictures"):
-                pic = Picture()
-                pic.data, pic.mime, pic.type = art, "image/jpeg", 3
-                fl.clear_pictures()
-                fl.add_picture(pic)
-                fl.save()
-                ok = True
-    except Exception:
-        pass
-    return ok
-
-def _clean_file_stem(stem: str) -> str:
-    """Limpa o nome do arquivo pra virar nome de música: tira numeração
-    ("01 - ", "07."), sufixo de ripador e a sujeira de site de download —
-    "(Official Video)", "[HQ]", "(Lyrics)", "www.site.com" etc.
-    Preserva o que é informação musical: feat., remix, ao vivo."""
-    s = stem.strip()
-    s = re.sub(r"^\s*\d{1,3}\s*[-._)]\s*", "", s)              # "01 - ", "07.", "03_"
-    s = re.sub(r"^\s*track\s*\d+\s*[-._)]?\s*", "", s, flags=re.I)
-    s = s.replace("_", " ")
-    def _seg(m):
-        inner = m.group(0).lower()
-        if any(k in inner for k in ("feat", "ft.", "part", "remix", "ao vivo", "live", "acústic", "acoustic")):
-            return m.group(0)
-        if any(k in inner for k in ("official", "oficial", "video", "vídeo", "clipe", "lyric", "audio",
-                                    "áudio", "hd", "hq", "4k", "remaster", "download", "descarga",
-                                    "www", "http", ".com", ".br", "mp3", "full", "completa", "extended")):
-            return ""
-        return m.group(0)
-    s = re.sub(r"\([^)]*\)|\[[^\]]*\]", _seg, s)
-    s = re.sub(r"(?:www\.|https?://)\S+", "", s, flags=re.I)   # links soltos
-    s = re.sub(r"\S*\.(?:com|net|org|br)\b", "", s, flags=re.I)
-    s = re.sub(r"\s{2,}", " ", s).strip(" -–_.~")
-    return s
-
-def _up_meta(p: Path, fallback_name: str = "") -> dict:
-    """Lê TUDO que as tags do arquivo têm: título/artista/álbum/duração/capa
-    + ano, gênero, nº da faixa e bitrate. Sem tags: cai pro nome do arquivo
-    limpo ('Artista - Título') — o resto a busca online completa."""
-    title = artist = album = genre = ""
-    year = 0
-    dur = 0.0
-    bitrate = 0
-    track_no = 0
-    art = None
-    m = None
-    try:
-        from mutagen import File as MFile
-        try:
-            m = MFile(str(p), easy=True)
-            if m is not None:
-                dur = float(getattr(m.info, "length", 0) or 0)
-                bitrate = int(getattr(m.info, "bitrate", 0) or 0)
-                def _g(k):
-                    v = (m.get(k) or [""])[0]
-                    return str(v) if v else ""
-                title, artist, album, genre = _g("title"), _g("artist"), _g("album"), _g("genre")
-                dt = _g("date") or _g("originaldate")
-                y = re.search(r"(\d{4})", dt)
-                if y:
-                    year = int(y.group(1))
-                tn = _g("tracknumber")
-                t2 = re.match(r"(\d+)", tn)
-                if t2:
-                    track_no = int(t2.group(1))
-        except Exception:
-            m = None            # stream de áudio ilegível — as tags podem salvar
-        if m is not None:
-            try:
-                pics = getattr(m, "pictures") or []   # FLAC/ogg
-                if pics:
-                    art = bytes(pics[0].data)
-            except Exception:
-                pass
-        if not title or not artist or art is None:
-            try:
-                from mutagen.id3 import ID3
-                tags = ID3(str(p))
-                _tg = lambda k: (str(tags.get(k)) if tags.get(k) else "")
-                if not title:
-                    title = _tg("TIT2")
-                if not artist:
-                    artist = _tg("TPE1")
-                if not album:
-                    album = _tg("TALB")
-                if not genre:
-                    genre = _tg("TCON")
-                if not year:
-                    y = re.search(r"(\d{4})", _tg("TDRC") or _tg("TYER"))
-                    if y:
-                        year = int(y.group(1))
-                if not track_no:
-                    t2 = re.match(r"(\d+)", _tg("TRCK"))
-                    if t2:
-                        track_no = int(t2.group(1))
-                if art is None:
-                    apic = tags.getall("APIC")
-                    if apic:
-                        art = bytes(apic[0].data)
-            except Exception:
-                pass
-        if art is None:
-            try:
-                from mutagen.mp4 import MP4
-                mp4 = MP4(str(p))
-                tags = mp4.tags or {}
-                covr = tags.get("covr")
-                if covr:
-                    art = bytes(covr[0])
-                if not genre:
-                    genre = (tags.get("©gen") or [""])[0]
-                if not year:
-                    y = re.search(r"(\d{4})", str((tags.get("©day") or [""])[0] or ""))
-                    if y:
-                        year = int(y.group(1))
-            except Exception:
-                pass
-    except Exception:
-        pass
-    stem = _clean_file_stem(Path(fallback_name).stem if fallback_name else p.stem)
-    from_tags = bool(title)
-    if not title:
-        if " - " in stem:
-            a, _, t = stem.partition(" - ")
-            artist = artist or a.strip()
-            title = t.strip() or stem
-        else:
-            title = stem
-    return {"title": title[:200], "artist": (artist or "Minhas músicas")[:200],
-            "album": album[:200], "dur": round(dur, 1), "art": art, "from_tags": from_tags,
-            "year": year, "genre": genre[:80], "track_no": track_no, "bitrate": bitrate}
-
-UP_DIR_MAX_MB = 10000   # teto de 10 GB para biblioteca própria
+from metadata_service import (
+    UP_EXT,
+    UP_MAX_MB,
+    UP_DIR_MAX_MB,
+    deezer_guess as _deezer_guess,
+    itunes_guess as _itunes_guess,
+    meta_candidates as _meta_candidates,
+    is_safe_url as _is_safe_url,
+    dl_art as _dl_art,
+    up_write_tags as _up_write_tags,
+    clean_file_stem as _clean_file_stem,
+    up_meta as _up_meta,
+)
 
 @app.post("/api/uploads")
 def upload_tracks(request: Request, files: list[UploadFile] = File(...)):

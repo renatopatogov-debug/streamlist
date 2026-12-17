@@ -20,7 +20,7 @@ import time
 os.environ.setdefault("AUTO_UPDATE_YTDLP", "1")
 
 import uvicorn
-from app import app, BASE
+from app import app, BASE, SETTINGS, _start_cloudflared_tunnel
 
 PORT = int(os.environ.get("PORT", "8787"))
 URL = f"http://127.0.0.1:{PORT}"
@@ -48,6 +48,8 @@ def main():
                 sys.exit(1)
             time.sleep(0.15)
         print(f"  🎵 StremMusic Desktop — servidor rodando em {URL}")
+        if SETTINGS.get("cloudflare_tunnel"):
+            _start_cloudflared_tunnel(PORT)
     else:
         server = None
         print(f"  🎵 StremMusic Desktop — conectando ao servidor já ativo em {URL}")

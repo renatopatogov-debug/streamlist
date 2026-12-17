@@ -35,6 +35,9 @@ bin/
 cloudflared*
 .zwork/
 backup-*/
+release-*/
+release-*.zip
+release-*.rar
 .pytest_cache/
 .coverage
 htmlcov/

@@ -18,7 +18,8 @@
     }
     if (lay !== 'studio' && lay !== 'compact' && lay !== 'classic') lay = 'classic';
     document.documentElement.dataset.layout = lay;
-    if (localStorage.getItem('sm-theme') === 'night') document.documentElement.dataset.theme = 'night';
+    var th = localStorage.getItem('sm-theme');
+    if (th === 'night' || th === 'aurora') document.documentElement.dataset.theme = th;
     if (localStorage.getItem('sm-perf') === 'lite') document.documentElement.dataset.perf = 'lite';
   } catch (e) { document.documentElement.dataset.layout = 'classic'; }
 })();
@@ -49,43 +50,51 @@
       <span>StremMusic</span>
     </div>
     <nav aria-label="Navegação principal">
-      <button aria-label="Explorar" data-tab="search" class="active">
+      <button title="Explorar" aria-label="Explorar" data-tab="search" class="active">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
         <span>Explorar</span>
       </button>
 
       <div class="label">Biblioteca</div>
-      <button type="button" class="mobile-only-nav" id="nav-mobile-lib" aria-label="Biblioteca">
+      <button type="button" class="mobile-only-nav" id="nav-mobile-lib" title="Biblioteca" aria-label="Biblioteca">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="m16 6 4 14"/><path d="M12 6v14"/><path d="M8 8v12"/><path d="M4 4v16"/></svg>
         <span>Biblioteca</span>
       </button>
 
-      <button aria-label="Playlists" data-tab="playlists">
+      <button title="Playlists" aria-label="Playlists" data-tab="playlists">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15V6"/><path d="M18.5 18a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Z"/><path d="M12 12H3"/><path d="M16 6H3"/><path d="M12 18H3"/></svg>
         <span>Playlists</span>
       </button>
-      <button aria-label="Favoritas" data-tab="favorites">
+      <button title="Favoritas" aria-label="Favoritas" data-tab="favorites">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>
         <span>Favoritas</span>
       </button>
-      <button aria-label="Histórico" data-tab="history">
+      <button title="Histórico" aria-label="Histórico" data-tab="history">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></svg>
         <span>Histórico</span>
       </button>
-      <button aria-label="Minhas músicas" data-tab="uploads">
+      <button title="Minhas músicas" aria-label="Minhas músicas" data-tab="uploads">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
         <span>Minhas</span>
       </button>
-      <button aria-label="Downloads" data-tab="downloads">
+      <button title="Downloads" aria-label="Downloads" data-tab="downloads">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
         <span>Downloads</span>
       </button>
-      <button aria-label="Offline no aparelho" data-tab="offline">
+      <button title="No celular" aria-label="No celular" data-tab="offline">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="20" x="5" y="2" rx="2" ry="2"/><path d="M12 18h.01"/></svg>
         <span>No celular</span>
       </button>
+      <button title="Podcasts" aria-label="Podcasts" data-tab="podcasts">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
+        <span>Podcasts</span>
+      </button>
+      <button title="Rádios ao vivo" aria-label="Rádios ao vivo" data-tab="radios">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/><path d="M19.1 4.9C23 8.8 23 15.1 19.1 19"/></svg>
+        <span>Rádios</span>
+      </button>
 
-      <button aria-label="Configurações" data-tab="settings">
+      <button title="Ajustes" aria-label="Configurações" data-tab="settings">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
         <span>Ajustes</span>
       </button>
@@ -94,7 +103,7 @@
 
   <div class="main">
     <header>
-      <button class="toggle-sidebar" id="btn-toggle-menu" title="Recolher menu" aria-label="Recolher menu">
+      <button class="toggle-sidebar" id="btn-toggle-menu" title="Recolher menu" aria-label="Recolher menu" aria-expanded="true">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></svg>
       </button>
       <div class="search-wrap" id="search-wrap">
@@ -105,13 +114,20 @@
         </button>
       </div>
       <div class="header-right">
-        <button type="button" class="chip" id="net-chip" title="Status da conexão"><span class="dot"></span><span id="net-txt">Online</span></button>
+        <button type="button" class="chip" id="net-chip" title="Status da conexão" aria-label="Status da conexão"><span class="dot"></span><span id="net-txt">Online</span></button>
+        <button type="button" class="remote-btn" id="btn-remote" title="Dispositivos e Controle Remoto" aria-label="Dispositivos e Controle Remoto">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="10" x="2" y="4" rx="2"/><line x1="6" y1="18" x2="12" y2="18"/><line x1="9" y1="14" x2="9" y2="18"/><rect width="6" height="11" x="16" y="9" rx="1.5"/><line x1="19" y1="17.5" x2="19.01" y2="17.5"/></svg>
+          <span class="remote-badge" id="remote-badge"></span>
+        </button>
         <a href="/painel" target="_blank" id="btn-host-panel" class="host-btn" title="Painel do Host · Conectar celular e Túnel 4G/5G" aria-label="Painel do Host" style="display:none">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect width="5" height="5" x="3" y="3" rx="1"/><rect width="5" height="5" x="16" y="3" rx="1"/><rect width="5" height="5" x="3" y="16" rx="1"/><path d="M21 16h-3a2 2 0 0 0-2 2v3"/><path d="M21 21v.01"/><path d="M12 7v3a2 2 0 0 1-2 2H7"/><path d="M3 12h.01"/><path d="M12 3h.01"/><path d="M12 16v.01"/><path d="M16 12h1"/><path d="M21 12v.01"/><path d="M12 21v-1"/></svg>
         </a>
-        <button type="button" class="user-chip" id="user-chip" title="Perfil ativo">
+        <button type="button" class="user-chip" id="user-chip" title="Perfil ativo" aria-label="Perfil ativo">
           <span class="user-chip-avatar" id="user-chip-avatar">P</span>
           <span id="user-chip-name">Principal</span>
+        </button>
+        <button type="button" id="btn-theme" class="icon-btn" title="Alternar visual: Padrão / Aurora / Noturno (Alt+T)" aria-label="Alternar tema visual">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3L12 3Z"/></svg>
         </button>
         <button id="btn-layout" data-layout="classic" title="Alternar layout (Alt+1..4)" aria-label="Alternar layout">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></svg>
@@ -126,6 +142,8 @@
         <button type="button" class="mlib-pill" data-lib="history">Histórico</button>
         <button type="button" class="mlib-pill" data-lib="uploads">Minhas</button>
         <button type="button" class="mlib-pill" data-lib="downloads">Downloads</button>
+        <button type="button" class="mlib-pill" data-lib="podcasts">Podcasts</button>
+        <button type="button" class="mlib-pill" data-lib="radios">Rádios</button>
       </div>
       <div id="list"></div>
     </div>
@@ -133,11 +151,11 @@
 </div>
 
 <div class="queue-backdrop" id="queue-backdrop"></div>
-<div class="queue-panel" id="queue-panel">
+<div class="queue-panel" id="queue-panel" role="dialog" aria-modal="true" aria-labelledby="queue-head-title">
   <div class="queue-header">
-    <h3>Fila de Reprodução</h3>
+    <h3 id="queue-head-title">Fila de Reprodução</h3>
     <div style="display:flex; align-items:center; gap:4px;">
-      <button id="btn-smart-q" title="Continuar com faixas sugeridas pelo histórico">
+      <button id="btn-smart-q" title="Continuar com faixas sugeridas pelo histórico" aria-label="Continuar com faixas sugeridas pelo histórico">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/></svg>
       </button>
       <button id="btn-close-queue" aria-label="Fechar fila">
@@ -165,16 +183,16 @@
       </div>
     </div>
     <div class="now-actions">
-      <button class="pc-btn" id="player-fav" title="Favoritar">
+      <button class="pc-btn" id="player-fav" title="Favoritar" aria-label="Favoritar">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/></svg>
       </button>
-      <button class="pc-btn" id="player-add" title="Adicionar à playlist">
+      <button class="pc-btn" id="player-add" title="Adicionar à playlist" aria-label="Adicionar à playlist">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M11 12H3"/><path d="M16 6H3"/><path d="M16 18H3"/><path d="M18 9v6"/><path d="M21 12h-6"/></svg>
       </button>
-      <button class="pc-btn" id="player-radio" title="Rádio desta música">
+      <button class="pc-btn music-only-btn" id="player-radio" title="Rádio desta música" aria-label="Rádio desta música">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/><path d="M19.1 4.9C23 8.8 23 15.1 19.1 19"/></svg>
       </button>
-      <button class="pc-btn" id="player-station" title="Salvar rádio como estação" style="display:none">
+      <button class="pc-btn" id="player-station" title="Salvar rádio como estação" aria-label="Salvar rádio como estação" style="display:none">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/></svg>
       </button>
     </div>
@@ -182,19 +200,22 @@
 
   <div class="center">
     <div class="controls">
-      <button class="pc-btn" id="btn-shuffle" title="Aleatório">
+      <button class="pc-btn music-only-btn" id="btn-shuffle" title="Aleatório" aria-label="Modo aleatório" aria-pressed="false">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M2 18h1.4c1.3 0 2.5-.6 3.3-1.7l6.1-8.6c.7-1.1 2-1.7 3.3-1.7H22"/><path d="m18 2 4 4-4 4"/><path d="M2 6h1.9c1.5 0 2.9.9 3.6 2.2"/><path d="M22 18h-5.9c-1.3 0-2.6-.7-3.3-1.8l-.5-.8"/><path d="m18 14 4 4-4 4"/></svg>
       </button>
-      <button class="pc-btn" id="btn-prev" title="Anterior (←)">
+      <button class="pc-btn" id="btn-prev" title="Anterior (←)" aria-label="Faixa anterior">
         <svg viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="19 20 9 12 19 4 19 20"/><line x1="5" y1="19" x2="5" y2="5"/></svg>
       </button>
-      <button class="pc-btn" id="play-btn" title="Play/Pause (Espaço)" disabled>
+      <button type="button" class="pc-btn pod-only-btn" id="btn-skip-back" title="Voltar 15s" aria-label="Voltar 15 segundos" hidden>-15</button>
+      <button class="pc-btn" id="play-btn" title="Play/Pause (Espaço)" aria-label="Reproduzir" disabled>
         <svg id="play-i" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"/></svg>
       </button>
-      <button class="pc-btn" id="btn-next" title="Próxima (→)">
+      <button type="button" class="pc-btn pod-only-btn" id="btn-skip-fwd" title="Avançar 30s" aria-label="Avançar 30 segundos" hidden>+30</button>
+      <button type="button" class="pc-btn pod-only-btn" id="btn-speed" title="Velocidade do podcast" aria-label="Velocidade do podcast" hidden>1x</button>
+      <button class="pc-btn" id="btn-next" title="Próxima (→)" aria-label="Próxima faixa">
         <svg viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>
       </button>
-      <button class="pc-btn" id="btn-repeat" title="Repetir">
+      <button class="pc-btn music-only-btn" id="btn-repeat" title="Repetir" aria-label="Repetir" aria-pressed="false">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="m17 2 4 4-4 4"/><path d="M3 11v-1a4 4 0 0 1 4-4h14"/><path d="m7 22-4-4 4-4"/><path d="M21 13v1a4 4 0 0 1-4 4H3"/></svg>
       </button>
     </div>
@@ -206,19 +227,26 @@
   </div>
 
   <div class="right-controls">
-    <button class="pc-btn btn-lyr" id="btn-lyr" title="Letras (L)">
+    <button class="pc-btn" id="btn-eq" title="Equalizador e Áudio (E)" aria-label="Equalizador e Áudio">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="2" y1="14" x2="6" y2="14"/><line x1="10" y1="8" x2="14" y2="8"/><line x1="18" y1="16" x2="22" y2="16"/></svg>
+    </button>
+    <button class="pc-btn" id="btn-sleep" title="Sleep Timer" aria-label="Sleep Timer">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+      <span class="sleep-badge" id="sleep-badge"></span>
+    </button>
+    <button class="pc-btn btn-lyr music-only-btn" id="btn-lyr" title="Letras (L)" aria-label="Letras">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>
     </button>
-    <button class="pc-btn" id="btn-queue" title="Fila (Q)">
+    <button class="pc-btn" id="btn-queue" title="Fila (Q)" aria-label="Fila de reprodução">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
     </button>
     <div class="volume">
-      <button class="pc-btn" id="mute-btn" title="Mudo (M)">
+      <button class="pc-btn" id="mute-btn" title="Mudo (M)" aria-label="Desativar som">
         <svg id="vol-i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"></svg>
       </button>
       <input type="range" id="vol" min="0" max="1" step="0.01" value="0.8" aria-label="Volume">
     </div>
-    <button class="pc-btn" id="btn-expand" title="Tela cheia (F)">
+    <button class="pc-btn" id="btn-expand" title="Tela cheia (F)" aria-label="Tela cheia">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
     </button>
   </div>
@@ -245,25 +273,26 @@
 </button>
 
 <audio id="audio" preload="auto"></audio>
+<audio id="audio-b" preload="auto"></audio>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <!-- Menu de ações da faixa (mobile & overflow) -->
 <div class="sheet-ov" id="track-sheet-ov">
-  <div class="sheet" id="track-sheet"></div>
+  <div class="sheet" id="track-sheet" role="dialog" aria-modal="true" aria-label="Ações da faixa"></div>
 </div>
 
 <!-- Modal: adicionar à playlist -->
 <div class="modal-ov" id="pl-modal">
-  <div class="modal">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="plm-head-title">
     <div class="modal-head">
-      <h3>Adicionar à Playlist</h3>
+      <h3 id="plm-head-title">Adicionar à Playlist</h3>
       <button id="plm-close" aria-label="Fechar">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
       </button>
     </div>
     <div id="plm-list"></div>
     <div class="plm-new">
-      <input id="plm-name" placeholder="Nova playlist…" maxlength="60">
+      <input id="plm-name" placeholder="Nova playlist…" maxlength="60" aria-label="Nome da nova playlist">
       <button class="btn" id="plm-create">Criar</button>
     </div>
   </div>
@@ -271,9 +300,9 @@
 
 <!-- Modal: editar faixa importada -->
 <div class="modal-ov" id="up-modal">
-  <div class="modal">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="upm-head-title">
     <div class="modal-head">
-      <h3>Editar faixa</h3>
+      <h3 id="upm-head-title">Editar faixa</h3>
       <button id="upm-close" aria-label="Fechar">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
       </button>
@@ -311,9 +340,9 @@
 
 <!-- Modal: letras -->
 <div class="modal-ov" id="lyr-modal">
-  <div class="modal">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="lyr-head-title">
     <div class="modal-head">
-      <h3>Letra</h3>
+      <h3 id="lyr-head-title">Letra</h3>
       <button id="lyr-close" aria-label="Fechar">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
       </button>
@@ -326,9 +355,9 @@
 
 <!-- Modal: atalhos -->
 <div class="modal-ov" id="help-modal">
-  <div class="modal">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="help-head-title">
     <div class="modal-head">
-      <h3>Atalhos de teclado</h3>
+      <h3 id="help-head-title">Atalhos de teclado</h3>
       <button id="help-close" aria-label="Fechar">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
       </button>
@@ -337,6 +366,174 @@
   </div>
 </div>
 
+<!-- Modal: equalizador, normalizador e crossfade -->
+<div class="modal-ov" id="eq-modal">
+  <div class="modal eq-modal-box" role="dialog" aria-modal="true" aria-labelledby="eq-head-title">
+    <div class="modal-head">
+      <h3 id="eq-head-title">Equalizador &amp; Áudio</h3>
+      <button id="eq-close" aria-label="Fechar">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+      </button>
+    </div>
+    <div class="eq-presets" id="eq-presets" role="group" aria-label="Presets de equalização">
+      <button type="button" class="eq-preset" data-preset="flat">Flat</button>
+      <button type="button" class="eq-preset" data-preset="bass">Bass Boost</button>
+      <button type="button" class="eq-preset" data-preset="pop">Pop</button>
+      <button type="button" class="eq-preset" data-preset="rock">Rock</button>
+      <button type="button" class="eq-preset" data-preset="vocal">Vocal</button>
+    </div>
+    <div class="eq-bands" id="eq-bands"></div>
+    <div class="eq-extra">
+      <label class="eq-toggle-row" for="eq-norm">
+        <div>
+          <div class="eq-opt-title">Normalizar volume</div>
+          <div class="eq-opt-sub">Compressor suave que equilibra faixas baixas e evita picos bruscos.</div>
+        </div>
+        <input type="checkbox" id="eq-norm">
+      </label>
+      <div class="eq-xfade-row">
+        <div class="eq-xfade-head">
+          <div>
+            <div class="eq-opt-title">Crossfade entre faixas</div>
+            <div class="eq-opt-sub">Transição suave misturando o final da música com a próxima.</div>
+          </div>
+          <span class="eq-xfade-val" id="eq-xfade-val">Desligado</span>
+        </div>
+        <input type="range" id="eq-xfade" min="0" max="8" step="1" value="0" aria-label="Crossfade em segundos">
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Modal: sleep timer -->
+<div class="modal-ov" id="sleep-modal">
+  <div class="modal sleep-modal-box" role="dialog" aria-modal="true" aria-labelledby="sleep-head-title">
+    <div class="modal-head">
+      <h3 id="sleep-head-title">Sleep Timer</h3>
+      <button id="sleep-close" aria-label="Fechar">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+      </button>
+    </div>
+    <div class="sleep-status" id="sleep-status">Desligado — escolha em quanto tempo pausar a reprodução.</div>
+    <div class="sleep-grid" id="sleep-grid">
+      <button type="button" class="sleep-opt" data-sleep="0">Desligado</button>
+      <button type="button" class="sleep-opt" data-sleep="15">15 min</button>
+      <button type="button" class="sleep-opt" data-sleep="30">30 min</button>
+      <button type="button" class="sleep-opt" data-sleep="45">45 min</button>
+      <button type="button" class="sleep-opt" data-sleep="60">60 min</button>
+      <button type="button" class="sleep-opt" data-sleep="eot">Fim da faixa</button>
+    </div>
+  </div>
+</div>
+
+<!-- Modal: controle remoto e dispositivos -->
+<div class="modal-ov" id="remote-modal">
+  <div class="modal remote-modal-box" role="dialog" aria-modal="true" aria-labelledby="remote-head-title">
+    <div class="modal-head">
+      <h3 id="remote-head-title">Dispositivos &amp; Controle Remoto</h3>
+      <button id="remote-close" aria-label="Fechar">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+      </button>
+    </div>
+    <div class="remote-self-bar" id="remote-self">Conectando ao tempo real…</div>
+    <div class="remote-devices" id="remote-devices"></div>
+    <div class="remote-card" id="remote-card" style="display:none">
+      <div class="remote-card-label" id="rem-target-label">Tocando em outro dispositivo</div>
+      <div class="remote-now">
+        <img id="rem-img" alt="">
+        <div class="remote-now-info">
+          <div class="remote-title" id="rem-title">—</div>
+          <div class="remote-artist" id="rem-artist">—</div>
+        </div>
+        <button type="button" class="btn sm" id="rem-takeover" title="Transferir reprodução para este aparelho">Tocar aqui</button>
+      </div>
+      <div class="remote-prog">
+        <span class="time" id="rem-cur">0:00</span>
+        <input type="range" id="rem-seek" min="0" max="1000" value="0" step="1" aria-label="Posição remota">
+        <span class="time right" id="rem-tot">0:00</span>
+      </div>
+      <div class="remote-ctrls">
+        <button type="button" class="pc-btn" id="rem-prev" title="Anterior" aria-label="Faixa anterior no dispositivo remoto">
+          <svg viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="19 20 9 12 19 4 19 20"/><line x1="5" y1="19" x2="5" y2="5"/></svg>
+        </button>
+        <button type="button" class="pc-btn rem-play-btn" id="rem-play" title="Play / Pause" aria-label="Reproduzir ou pausar no dispositivo remoto">
+          <svg id="rem-play-i" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+        </button>
+        <button type="button" class="pc-btn" id="rem-next" title="Próxima" aria-label="Próxima faixa no dispositivo remoto">
+          <svg viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 4 15 12 5 20 5 4"/><line x1="19" y1="5" x2="19" y2="19"/></svg>
+        </button>
+        <div class="remote-vol">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>
+          <input type="range" id="rem-vol" min="0" max="1" step="0.02" value="0.8" aria-label="Volume remoto">
+        </div>
+      </div>
+    </div>
+
+    <div class="lt-section" id="lt-section">
+      <div class="lt-head">
+        <span class="remote-card-label">Ouvir Juntos (Sala com Código)</span>
+        <span class="lt-badge" id="lt-badge"></span>
+      </div>
+      <div id="lt-lobby">
+        <div class="lt-actions">
+          <button type="button" class="btn sm" id="lt-create">Criar sala</button>
+          <input id="lt-code-inp" placeholder="Código (ex.: A1B2C3D4)" maxlength="8" autocomplete="off">
+          <button type="button" class="btn ghost sm" id="lt-join">Entrar</button>
+        </div>
+      </div>
+      <div id="lt-active" style="display:none">
+        <div class="lt-room-bar">
+          <div>Código da sala: <b id="lt-room-code"></b></div>
+          <button type="button" class="btn ghost sm" id="lt-leave">Sair</button>
+        </div>
+        <div class="lt-members" id="lt-members"></div>
+        <div class="lt-chat-log" id="lt-chat-log"></div>
+        <div class="lt-actions">
+          <input id="lt-chat-inp" placeholder="Mensagem rápida na sala…" maxlength="200" autocomplete="off">
+          <button type="button" class="btn ghost sm" id="lt-chat-send">Enviar</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Modal: confirmação in-app -->
+<div class="modal-ov" id="confirm-modal">
+  <div class="modal confirm-modal-box" role="alertdialog" aria-modal="true" aria-labelledby="cfm-title" aria-describedby="cfm-msg">
+    <div class="modal-head">
+      <h3 id="cfm-title">Confirmar ação</h3>
+      <button id="cfm-close" aria-label="Fechar">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+      </button>
+    </div>
+    <p class="cfm-msg" id="cfm-msg"></p>
+    <div class="cfm-actions">
+      <button type="button" class="btn ghost sm" id="cfm-cancel">Cancelar</button>
+      <button type="button" class="btn danger sm" id="cfm-ok">Confirmar</button>
+    </div>
+  </div>
+</div>
+
+<!-- Modal: token de acesso (APP_TOKEN) -->
+<div class="modal-ov" id="token-modal">
+  <div class="modal confirm-modal-box" role="dialog" aria-modal="true" aria-labelledby="tok-head-title">
+    <div class="modal-head">
+      <h3 id="tok-head-title">Acesso protegido</h3>
+      <button id="tok-close" aria-label="Fechar">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+      </button>
+    </div>
+    <p class="cfm-msg" id="tok-msg">Este servidor pede um token de acesso (<code>APP_TOKEN</code>) para conectar.</p>
+    <div class="plm-new" style="border-top:none;padding-top:0">
+      <input type="password" id="tok-inp" placeholder="Cole o token de acesso…" autocomplete="off" aria-label="Token de acesso">
+      <button type="button" class="btn sm" id="tok-ok">Conectar</button>
+    </div>
+  </div>
+</div>
+
 <script src="/static/app.js"></script>
+<script src="/static/audio_pro.js"></script>
+<script src="/static/ws_remote.js"></script>
+<script src="/static/discover.js"></script>
 </body>
 </html>

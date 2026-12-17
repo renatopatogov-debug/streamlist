@@ -15,9 +15,9 @@ _LOCKED_HTML = """<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">
   h1{font-size:21px;font-weight:700;letter-spacing:-.025em;margin-bottom:8px;color:#fafafa}
   p{color:#a1a1aa;font-size:13.5px;line-height:1.55;margin-bottom:20px}
   code{background:#18181d;border:1px solid rgba(255,255,255,.08);color:#e4e4e7;padding:2px 8px;border-radius:6px;font-size:12px;font-family:ui-monospace,monospace}
-  form{display:flex;gap:8px;margin-top:8px}
-  input{flex:1;background:#0d0d10;border:1px solid rgba(255,255,255,.12);color:#fafafa;border-radius:10px;padding:11px 14px;font-size:14px;outline:none;font-family:inherit;transition:border-color .15s}
-  input:focus{border-color:rgba(255,255,255,.35)}
+  form{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+  input{flex:1 1 180px;min-width:0;background:#0d0d10;border:1px solid rgba(255,255,255,.12);color:#fafafa;border-radius:10px;padding:11px 14px;font-size:14px;font-family:inherit;transition:border-color .15s}
+  input:focus-visible{outline:2px solid #fafafa;outline-offset:2px;border-color:rgba(255,255,255,.35)}
   button{background:#fafafa;color:#09090b;border:0;border-radius:10px;padding:11px 18px;font-size:13.5px;font-weight:700;cursor:pointer;font-family:inherit;transition:background .15s}
   button:hover{background:#e4e4e7}
 </style></head>
@@ -43,7 +43,7 @@ _PAINEL_CSS = """
   .sub{color:#a1a1aa;font-size:13px;margin-top:2px}
   .btn-open{display:inline-flex;align-items:center;gap:8px;background:#141418;border:1px solid rgba(255,255,255,.1);color:#f4f4f5;text-decoration:none;padding:9px 16px;border-radius:10px;font-size:13px;font-weight:600;transition:background .15s,border-color .15s}
   .btn-open:hover{background:#1c1c22;border-color:rgba(255,255,255,.2)}
-  .controls-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px;margin-bottom:24px}
+  .controls-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr));gap:14px;margin-bottom:24px}
   .ctrl-card{background:#141418;border:1px solid rgba(255,255,255,.08);border-radius:14px;padding:18px 20px;display:flex;flex-direction:column;justify-content:space-between;gap:14px}
   .ctrl-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
   .ctrl-title{font-size:14px;font-weight:600;color:#fafafa}
@@ -60,12 +60,12 @@ _PAINEL_CSS = """
   button.ghost:hover{background:rgba(255,255,255,.11);border-color:rgba(255,255,255,.18)}
   .key-pill{font-family:ui-monospace,monospace;font-size:12px;color:#a1a1aa;background:#0d0d10;border:1px solid rgba(255,255,255,.08);padding:7px 12px;border-radius:8px;cursor:pointer;user-select:all}
   .key-pill b{color:#fafafa}
-  .sect-label{font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:#71717a;margin:8px 0 12px}
-  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:14px}
+  .sect-label{font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:#94949e;margin:8px 0 12px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(270px,100%),1fr));gap:14px}
   .card{background:#141418;border:1px solid rgba(255,255,255,.08);border-radius:14px;padding:20px;display:flex;flex-direction:column;transition:border-color .15s}
   .card:hover{border-color:rgba(255,255,255,.16)}
   .card.cf{background:#161418;border-color:rgba(255,59,92,.3)}
-  .tag{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.08em;color:#71717a}
+  .tag{font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.08em;color:#94949e}
   .card.cf .tag{color:#ff6b84}
   .ip{font-size:18px;font-weight:700;margin:4px 0 10px;color:#fafafa;letter-spacing:-.02em}
   .url-row{display:flex;align-items:center;gap:6px}
@@ -77,33 +77,38 @@ _PAINEL_CSS = """
   .hint{font-size:12.5px;color:#a1a1aa;line-height:1.5;text-align:center}
   .spin{display:inline-block;width:16px;height:16px;border:2px solid rgba(255,255,255,.15);border-top-color:#fafafa;border-radius:50%;animation:sp .8s linear infinite;vertical-align:-3px;margin-right:8px}
   @keyframes sp{to{transform:rotate(360deg)}}
-  .foot{margin-top:28px;padding-top:18px;border-top:1px solid rgba(255,255,255,.07);font-size:12.5px;color:#71717a;display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px}
+  .foot{margin-top:28px;padding-top:18px;border-top:1px solid rgba(255,255,255,.07);font-size:12.5px;color:#94949e;display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px}
   a{color:#f4f4f5;text-decoration:underline;text-underline-offset:3px;text-decoration-color:rgba(255,255,255,.25)}
   .users-box{background:#141418;border:1px solid rgba(255,255,255,.08);border-radius:14px;padding:20px 22px;margin-bottom:28px}
   .users-head{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:18px}
   .user-add-form{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
-  .user-add-form input{background:#0d0d10;border:1px solid rgba(255,255,255,.12);border-radius:10px;color:#fafafa;padding:9px 14px;font-size:13px;width:240px;outline:none;font-family:inherit}
-  .user-add-form input:focus{border-color:rgba(255,255,255,.35)}
-  .users-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:14px}
+  .user-add-form input{background:#0d0d10;border:1px solid rgba(255,255,255,.12);border-radius:10px;color:#fafafa;padding:9px 14px;font-size:13px;width:min(240px,100%);flex:1 1 180px;font-family:inherit}
+  .user-add-form input:focus-visible{outline:2px solid #fafafa;outline-offset:2px;border-color:rgba(255,255,255,.35)}
+  .users-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(280px,100%),1fr));gap:14px}
   .u-card{background:#0d0d10;border:1px solid rgba(255,255,255,.08);border-radius:12px;padding:16px;display:flex;flex-direction:column;justify-content:space-between;gap:12px}
   .u-card.admin{border-color:rgba(255,59,92,.3);background:#120f12}
   .u-top{display:flex;align-items:center;gap:12px}
   .u-avatar{width:36px;height:36px;border-radius:50%;background:#27272a;border:1px solid rgba(255,255,255,.12);color:#fafafa;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:14px}
   .u-meta{flex:1;min-width:0}
   .u-name{font-size:14px;font-weight:600;color:#fafafa;display:flex;align-items:center;gap:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .u-badge{font-size:10px;padding:2px 8px;border-radius:99px;font-weight:600;text-transform:uppercase}
+  .u-badge{font-size:11px;padding:2px 8px;border-radius:99px;font-weight:600;text-transform:uppercase}
   .u-badge.adm{background:rgba(255,59,92,.14);color:#ff6b84;border:1px solid rgba(255,59,92,.3)}
   .u-badge.usr{background:rgba(255,255,255,.06);color:#a1a1aa}
-  .u-seen{font-size:11.5px;color:#71717a;margin-top:2px}
+  .u-seen{font-size:11.5px;color:#94949e;margin-top:2px}
   .u-links{display:flex;flex-direction:column;gap:6px}
   .u-link{background:#141418;border:1px solid rgba(255,255,255,.06);border-radius:8px;padding:7px 10px;cursor:pointer;transition:border-color .15s,background .15s}
   .u-link:hover{border-color:rgba(255,255,255,.25);background:#18181d}
-  .u-link-type{font-size:10px;font-weight:600;color:#a1a1aa;text-transform:uppercase;display:block;margin-bottom:2px}
+  .u-link-type{font-size:11px;font-weight:600;color:#a1a1aa;text-transform:uppercase;display:block;margin-bottom:2px}
   .u-link-url{font-family:ui-monospace,monospace;font-size:11px;color:#d4d4d8;word-break:break-all}
   .u-actions{display:flex;align-items:center;gap:6px;padding-top:8px;border-top:1px solid rgba(255,255,255,.06);flex-wrap:wrap}
-  .btn-sm{padding:6px 11px;font-size:11.5px;border-radius:8px}
+  .btn-sm{min-height:32px;padding:7px 12px;font-size:11.5px;border-radius:8px}
   .btn-del{background:rgba(239,68,68,.12);color:#fca5a5;border:1px solid rgba(239,68,68,.25)}
   .btn-del:hover{background:rgba(239,68,68,.22);border-color:#f87171}
+  .pcfm-ov{position:fixed;inset:0;background:rgba(0,0,0,.72);display:none;align-items:center;justify-content:center;padding:16px;z-index:99}
+  .pcfm-ov.open{display:flex}
+  .pcfm-box{background:#141418;border:1px solid rgba(255,255,255,.14);border-radius:14px;padding:20px;max-width:380px;width:100%;box-shadow:0 24px 60px rgba(0,0,0,.65)}
+  .pcfm-msg{font-size:13.5px;color:#e4e4e7;line-height:1.5;margin:8px 0 18px}
+  .pcfm-act{display:flex;justify-content:flex-end;gap:10px}
 """
 
 _EMBEDDED_ASSETS: dict[str, str] = {

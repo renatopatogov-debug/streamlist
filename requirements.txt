@@ -1,5 +1,5 @@
 fastapi>=0.110
-uvicorn>=0.29
+uvicorn[standard]>=0.29
 # OBRIGATÓRIO: app.py tem rota de upload (/api/uploads) com UploadFile/File.
 # Sem este pacote o FastAPI (>=0.107) NÃO sobe: morre no import com
 # "Form data requires python-multipart to be installed".
