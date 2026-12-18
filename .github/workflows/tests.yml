@@ -5,7 +5,7 @@ on:
   pull_request:
 
 jobs:
-  smoke:
+  pytest:
     strategy:
       fail-fast: false
       matrix:
@@ -17,10 +17,12 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: requirements-server.txt
-      # requirements-server.txt: sem pywebview (só o modo janela precisa dele)
-      - run: pip install -r requirements-server.txt
-      - name: Testes de fumaça (não usam internet/YouTube)
-        run: python tests/test_smoke.py
+          cache-dependency-path: |
+            requirements-server.txt
+            constraints.txt
+      # sem pywebview (só o modo janela precisa dele); versões testadas via constraints
+      - run: pip install -c constraints.txt -r requirements-dev.txt
+      - name: Testes (nenhum usa internet/YouTube)
+        run: python -m pytest -q
         env:
           PYTHONUTF8: "1"

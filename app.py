@@ -62,6 +62,7 @@ if sys.platform == "win32":
 import asyncio
 import importlib
 import urllib.parse
+import collections
 import concurrent.futures as cf
 from contextlib import contextmanager
 from pathlib import Path
@@ -880,6 +881,7 @@ _RATE_LIMITS: dict[str, tuple[int, float]] = {
     "stream": (90, 60.0),
     "download": (30, 60.0),
     "radio": (20, 60.0),
+    "resolve": (60, 60.0),
 }
 
 def _check_rate_limit(request: Request, bucket: str):
@@ -2293,6 +2295,62 @@ def _extract_one(video_id: str, clients, ejs: bool | None = None) -> dict:
     return {"url": f["url"], "headers": f.get("http_headers") or hdrs, "client": _label(clients),
             "alts": _audio_alts(cands[1:], f["url"])}
 
+# ---------- Faixa rápida: InnerTube direto (android_vr) ----------
+# Medido nesta máquina (out/2026): a chamada direta ao /youtubei/v1/player com o client
+# ANDROID_VR devolve URLs de áudio SEM PO Token em ~1s, contra 9–11s da extração
+# completa do yt-dlp (webpage + player JS + PO Token). Quando o YouTube libera o vídeo
+# (nem sempre: vídeo "bot check"/"para crianças" volta LOGIN_REQUIRED), a faixa começa
+# em ~1s. Se falhar, segue o caminho de sempre, que NÃO muda. Liga/desliga:
+# DIRECT_INNERTUBE=0. A faixa se auto-desliga quando a taxa de acerto cai (IP marcado).
+DIRECT_INNERTUBE = os.environ.get("DIRECT_INNERTUBE", "1") != "0"
+_VR_VERSION = "1.65.10"
+_VR_UA = (f"com.google.android.apps.youtube.vr.oculus/{_VR_VERSION} "
+          "(Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip")
+_direct_hist: collections.deque = collections.deque(maxlen=12)   # True/False dos últimos resultados
+_direct_last_probe = [0.0]
+_direct_lock = threading.Lock()
+
+def _direct_wanted() -> bool:
+    """Usa a faixa rápida enquanto ela acerta; com taxa < 25% (≥8 amostras) só sonda a cada 60s."""
+    if not DIRECT_INNERTUBE:
+        return False
+    with _direct_lock:
+        n = len(_direct_hist)
+        if n >= 8 and sum(_direct_hist) / n < 0.25:
+            if time.time() - _direct_last_probe[0] < 60.0:
+                return False
+            _direct_last_probe[0] = time.time()
+        return True
+
+def _direct_note(ok: bool):
+    with _direct_lock:
+        _direct_hist.append(bool(ok))
+
+def _extract_direct_vr(video_id: str) -> dict:
+    body = {
+        "context": {"client": {
+            "clientName": "ANDROID_VR", "clientVersion": _VR_VERSION, "deviceMake": "Oculus",
+            "deviceModel": "Quest 3", "androidSdkVersion": 32, "osName": "Android",
+            "osVersion": "12L", "hl": "en", "userAgent": _VR_UA}},
+        "videoId": video_id, "contentCheckOk": True, "racyCheckOk": True,
+    }
+    r = session.post(
+        "https://www.youtube.com/youtubei/v1/player?prettyPrint=false", json=body,
+        headers={"User-Agent": _VR_UA, "X-YouTube-Client-Name": "28", "X-YouTube-Client-Version": _VR_VERSION},
+        timeout=(3, 5), proxies={"https": YT_PROXY} if YT_PROXY else None)
+    d = r.json()
+    st = (d.get("playabilityStatus") or {}).get("status")
+    fmts = [f for f in ((d.get("streamingData") or {}).get("adaptiveFormats") or [])
+            if str(f.get("mimeType", "")).startswith("audio/") and f.get("url")]
+    if st != "OK" or not fmts:
+        # LOGIN_REQUIRED etc. é decisão do YouTube para ESTE vídeo/IP: não é erro nosso
+        raise RuntimeError(f"direto android_vr: {st or r.status_code}")
+    # m4a (aac) toca em qualquer navegador (Safari não toca opus/webm); depois maior bitrate
+    fmts.sort(key=lambda f: ("mp4" in str(f.get("mimeType", "")), f.get("bitrate") or 0), reverse=True)
+    best = fmts[0]
+    alts = [f["url"] for f in fmts[1:3]]
+    return {"url": best["url"], "headers": {"User-Agent": _VR_UA}, "client": "direct_vr", "alts": alts}
+
 def _extract(video_id: str, avoid=(), urgent: bool = False) -> dict:
     avoid = set(avoid)
     # evita clients marcados como ruins para este vídeo (403 recente no stream)
@@ -2305,6 +2363,17 @@ def _extract(video_id: str, avoid=(), urgent: bool = False) -> dict:
         clients_list = list(_full)
     # quem a sondagem mediu mais rápido vai na frente, e o último validado sem 403 no CDN vence empates
     clients_list = _prefer_last_ok(_ordered_clients(clients_list))
+    errors = []
+    start = time.time()
+    if "direct_vr" not in avoid and not (urgent and video_id not in _wanted) and _direct_wanted():
+        try:
+            data = _extract_direct_vr(video_id)
+            _direct_note(True)
+            print(f"⚡ URL de {video_id} via direct_vr em {time.time() - start:.2f}s")
+            return data
+        except Exception as e:
+            _direct_note(False)
+            errors.append(str(e)[:120])
     wave_n = max(1, min(4, int(SETTINGS.get("race_wave") or RACE_WAVE)))
     wave_to = max(5, min(90, int(SETTINGS.get("extract_timeout") or EXTRACT_TIMEOUT)))
     # 1ª onda = UM client só (o mais rápido medido). Medido nesta máquina: 3
@@ -2315,9 +2384,7 @@ def _extract(video_id: str, avoid=(), urgent: bool = False) -> dict:
     resto = clients_list[1:]
     passo = max(1, wave_n - 1) if wave_n > 1 else 1
     waves = [clients_list[:1]] + ([resto[i:i + passo] for i in range(0, len(resto), passo)] if resto else [])
-    start = time.time()
     deadline = start + TOTAL_EXTRACT_TIMEOUT
-    errors = []
     for wi, wave in enumerate(waves):
         # ninguém está mais pedindo este vídeo? larga esta antes de gastar mais rede
         # (com vários aparelhos, só cancela quando o vídeo ficou sem pedido ativo)
@@ -3796,7 +3863,7 @@ def _open_radio_stream(cur: str, token: "_GateToken"):
         if not _is_safe_url(cur):
             raise HTTPException(400, "URL de rádio bloqueada por segurança")
         try:
-            r = requests.get(cur, headers={"User-Agent": UA, "Icy-MetaData": "0"}, stream=True, timeout=(6, 15), allow_redirects=False)
+            r = _safe_get(cur, headers={"User-Agent": UA, "Icy-MetaData": "0"}, stream=True, timeout=(6, 15))
         except Exception as e:
             raise HTTPException(502, "Rádio indisponível no momento.")
         if r.is_redirect or r.status_code in (301, 302, 303, 307, 308):
@@ -3964,7 +4031,7 @@ def artist_tracks(request: Request, id: str = "", name: str = ""):
 
 @app.get("/api/resolve/{video_id}")
 def resolve(video_id: str, request: Request, title: str = "", artist: str = ""):
-    _check_rate_limit(request, "stream")
+    _check_rate_limit(request, "resolve")     # balde próprio: o pré-aquecimento por hover não gasta o do play
     if not VID_RE.match(video_id):
         raise HTTPException(400, "video_id inválido")
     if not _resolve_gate.acquire(blocking=False):
@@ -4562,6 +4629,33 @@ def cache_warm(body: dict):
         if n:
             _warm_cond.notify_all()
     return {"ok": True, "queued": n}
+
+# ---------- Saúde do servidor ----------
+_BOOT_TS = time.time()
+
+@app.get("/api/health")
+def api_health(request: Request):
+    """Qualquer cliente: só 'está vivo'. Admin: ocupação dos limites e da faixa rápida."""
+    base = {"ok": True, "uptime_s": int(time.time() - _BOOT_TS)}
+    if not _is_admin_req(request):
+        return base
+    with _direct_lock:
+        dh = list(_direct_hist)
+    with _ws_ip_lock:
+        ws_conns = sum(_ws_ip_conns.values())
+    base.update({
+        "extracoes_em_andamento": _EXTRACT_MAX - _extract_gate._value,
+        "extracoes_max": _EXTRACT_MAX,
+        "preaquecimentos_em_andamento": _resolve_gate._initial_value - _resolve_gate._value,
+        "radios_abertas": _radio_gate._initial_value - _radio_gate._value,
+        "ws_conexoes": ws_conns,
+        "ws_salas": len(_ws_hub.together),
+        "cache_urls": len(_stream_cache),
+        "faixa_rapida": {"ativa": DIRECT_INNERTUBE, "amostras": len(dh),
+                         "taxa_acerto": round(sum(dh) / len(dh), 2) if dh else None},
+        "ytdlp": getattr(yt_dlp.version, "__version__", None),
+    })
+    return base
 
 # ---------- Saúde do motor de extração (apontamento do Argon) ----------
 # O _client_health só aparecia no terminal; agora o painel VÊ e PODE resetar.
@@ -5599,6 +5693,7 @@ from metadata_service import (
     itunes_guess as _itunes_guess,
     meta_candidates as _meta_candidates,
     is_safe_url as _is_safe_url,
+    safe_get as _safe_get,
     dl_art as _dl_art,
     up_write_tags as _up_write_tags,
     clean_file_stem as _clean_file_stem,

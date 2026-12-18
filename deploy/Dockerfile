@@ -34,8 +34,8 @@ COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
 ARG BGUTIL_VERSION=2.0.2
 
 WORKDIR /app
-COPY requirements-server.txt ./
-RUN pip install -r requirements-server.txt "bgutil-ytdlp-pot-provider==${BGUTIL_VERSION}"
+COPY requirements-server.txt constraints.txt ./
+RUN pip install -c constraints.txt -r requirements-server.txt "bgutil-ytdlp-pot-provider==${BGUTIL_VERSION}"
 
 # Provedor de PO Token (servidor HTTP em 127.0.0.1:4416). O app sobe o Deno
 # sozinho no arranque e cai no modo script se isto não existir. Best-effort:

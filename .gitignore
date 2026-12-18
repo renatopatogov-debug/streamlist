@@ -52,3 +52,6 @@ htmlcov/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# estado de execução do túnel (PID do cloudflared)
+.cloudflared.pid

@@ -3382,3 +3382,30 @@ async function bootApp() {
 }
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bootApp);
 else setTimeout(bootApp, 0);
+
+// ---- Pré-aquecimento por intenção: o mouse parou ~200ms numa faixa => já resolve a URL ----
+// A extração leva de 1s (faixa rápida) a ~10s; começar no hover tira esse tempo do clique.
+// O servidor limita a concorrência (/api/resolve nunca espera nem estoura o pool) e o
+// Set evita repetir a mesma faixa.
+(() => {
+  const warmed = new Set();
+  let timer = null, pending = null;
+  const ID = /^[A-Za-z0-9_-]{11}$/;
+  document.addEventListener('pointerover', (e) => {
+    if (e.pointerType && e.pointerType !== 'mouse') return;
+    const row = e.target.closest?.('.track[data-id]');
+    if (!row || row === pending) return;
+    pending = row;
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      const id = row.dataset.id;
+      if (!ID.test(id) || warmed.has(id) || !navigator.onLine) return;
+      if (warmed.size > 200) warmed.clear();
+      warmed.add(id);
+      fetch(`/api/resolve/${id}`).catch(() => {});
+    }, 200);
+  }, { passive: true });
+  document.addEventListener('pointerout', (e) => {
+    if (pending && !pending.contains(e.relatedTarget)) { clearTimeout(timer); pending = null; }
+  }, { passive: true });
+})();

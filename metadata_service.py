@@ -6,6 +6,7 @@ de capas e leitura/gravação de tags de áudio (mutagen) para uploads locais.
 import ipaddress
 import re
 import socket
+import threading
 import urllib.parse
 from pathlib import Path
 
@@ -89,8 +90,37 @@ def meta_candidates(title: str, artist: str = "", dur: float = 0.0) -> list:
     return out
 
 
+def _ip_is_public(ip) -> bool:
+    return not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
+                or ip.is_reserved or ip.is_unspecified or not ip.is_global)
+
+
+def _resolve_public(hostname: str, port: int | None = None) -> list[str] | None:
+    """Resolve UMA vez e devolve os IPs, ou None se algum não for público (ou não resolver)."""
+    try:
+        ip = ipaddress.ip_address(hostname)
+        return [str(ip)] if _ip_is_public(ip) else None
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(hostname, port or 443, type=socket.SOCK_STREAM)
+    except Exception:
+        return None
+    out = []
+    for item in infos:
+        ip = ipaddress.ip_address(item[4][0])
+        if not _ip_is_public(ip):
+            return None
+        out.append(str(ip))
+    # IPv4 primeiro: o app força IPv4 nas demais conexões (IPv6 quebrado trava)
+    out.sort(key=lambda a: ":" in a)
+    return out or None
+
+
 def is_safe_url(url: str) -> bool:
-    """Valida URL externa pública bloqueando IPs privados, loopback, link-local ou reservados."""
+    """Valida URL externa pública bloqueando IPs privados, loopback, link-local ou reservados.
+    ATENÇÃO: só a validação — quem for CONECTAR deve usar safe_get(), que fixa o IP
+    validado na conexão (senão o DNS pode responder outro IP na segunda consulta)."""
     try:
         p = urllib.parse.urlparse(url)
         if p.scheme not in ("https", "http"):
@@ -98,20 +128,55 @@ def is_safe_url(url: str) -> bool:
         hostname = p.hostname
         if not hostname or hostname.lower() in ("localhost", "127.0.0.1", "::1"):
             return False
-        try:
-            ip = ipaddress.ip_address(hostname)
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or not ip.is_global:
-                return False
-        except ValueError:
-            addr_info = socket.getaddrinfo(hostname, None)
-            for item in addr_info:
-                ip_str = item[4][0]
-                ip = ipaddress.ip_address(ip_str)
-                if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or not ip.is_global:
-                    return False
-        return True
+        return _resolve_public(hostname, p.port) is not None
     except Exception:
         return False
+
+
+# ---- Anti DNS-rebinding: a conexão usa o MESMO IP que foi validado ----
+# is_safe_url() resolve o DNS e o `requests` resolvia DE NOVO ao conectar: um servidor DNS
+# malicioso respondia um IP público na checagem e 127.0.0.1/192.168.x na conexão. Aqui o
+# IP validado fica "preso" ao host (por thread) e o urllib3 conecta nele; o TLS segue
+# usando o NOME do host (SNI e certificado), então nada muda para sites legítimos.
+_pins = threading.local()
+_patched = False
+_patch_lock = threading.Lock()
+
+
+def _install_pin_hook():
+    global _patched
+    with _patch_lock:
+        if _patched:
+            return
+        from urllib3.util import connection as _uc
+        _orig = _uc.create_connection
+
+        def _pinned_create_connection(address, *a, **kw):
+            host, port = address
+            ip = (getattr(_pins, "map", None) or {}).get(host)
+            return _orig((ip, port) if ip else address, *a, **kw)
+
+        _uc.create_connection = _pinned_create_connection
+        _patched = True
+
+
+def safe_get(url: str, **kw):
+    """requests.get que só conecta em IP público JÁ validado (sem rebinding).
+    Não segue redirect sozinho: quem chama trata cada salto e chama safe_get de novo."""
+    p = urllib.parse.urlparse(url)
+    if p.scheme not in ("https", "http") or not p.hostname or p.hostname.lower() in ("localhost",):
+        raise ValueError("URL bloqueada")
+    ips = _resolve_public(p.hostname, p.port)
+    if not ips:
+        raise ValueError("host não público")
+    kw["allow_redirects"] = False
+    _install_pin_hook()
+    prev = getattr(_pins, "map", None)
+    _pins.map = {**(prev or {}), p.hostname: ips[0]}
+    try:
+        return requests.get(url, **kw)
+    finally:
+        _pins.map = prev
 
 
 def dl_art(url: str):
@@ -123,7 +188,7 @@ def dl_art(url: str):
         for _ in range(4):
             if not is_safe_url(cur):
                 return None
-            with requests.get(cur, timeout=8, stream=True, allow_redirects=False) as r:
+            with safe_get(cur, timeout=8, stream=True) as r:
                 if r.is_redirect or r.status_code in (301, 302, 303, 307, 308):
                     loc = r.headers.get("location")
                     if not loc:

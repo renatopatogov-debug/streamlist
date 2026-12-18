@@ -112,6 +112,28 @@
 - **Resíduo no proxy de rádio:** o `is_safe_url` ainda resolve o DNS e o `requests` resolve de novo (TOCTOU). A lista de URLs conhecidas reduz muito a superfície, mas não elimina.
 - **Modularização do `app.py`** não foi feita (mudança grande, pede sessão própria).
 
+### Terceira leva (velocidade de reprodução + fechamento)
+| Achado | Correção | Onde |
+| --- | --- | --- |
+| 1ª reprodução leva 6–11 s (yt-dlp: página + player JS + PO Token) | **Faixa rápida**: chamada direta ao InnerTube com o client `ANDROID_VR`, sem PO Token. Medido aqui: **~1 s** (stream completo: 3,2 s vs ~9 s antes) quando o YouTube libera o vídeo; se não liberar (`LOGIN_REQUIRED`), cai no caminho de sempre, sem mudança (6–8 s). Auto-desliga quando o acerto cai abaixo de 25% (sonda a cada 60 s); `DIRECT_INNERTUBE=0` desliga; entra no `avoid` após 403 | `_extract_direct_vr`, `_direct_wanted`, `_extract` |
+| Clique em faixa fora do top 3 esperava a extração inteira | **Pré-aquecimento por intenção**: mouse parado 200 ms numa faixa já chama `/api/resolve` (limitado pelo teto de 3 vagas e por balde próprio de 60/min, para não gastar o do play) | `static/app.js` (final), `resolve` |
+| DNS rebinding no `is_safe_url` (TOCTOU) | `safe_get`: resolve **uma vez**, valida todos os IPs e conecta no IP validado (SNI/certificado seguem o nome). Usado no proxy de rádio e no download de capas. Teste com servidor local prova o pin (e falha se o gancho for removido) | `metadata_service.safe_get` |
+| Sem visão do estado do servidor | `/api/health`: público = vivo + uptime; admin = extrações/limites em uso, salas/conexões WS, acerto da faixa rápida, versão do yt-dlp | `api_health` |
+| Testes só em script único | pytest: `tests/conftest.py`, `test_engine.py`, `test_net_safety.py` e `test_legacy_smoke.py` (roda o script antigo de 180 verificações num subprocesso). `requirements-dev.txt`, `pytest.ini` | `tests/` |
+| Dependências com `>=` | `constraints.txt` com as versões testadas (yt-dlp fica solto de propósito), usado no Dockerfile e na CI | `constraints.txt` |
+
+**Rotas alternativas investigadas (e por que não entraram):**
+- **Piped:** a instância pública e a lista oficial estavam fora do ar nos testes.
+- **Invidious:** de 6 instâncias listadas, só 1 respondeu (e sem API habilitada). Além de instável, mandaria o ID de cada faixa para um terceiro e serviria o áudio por ele. Não vale como padrão.
+- **Client iOS direto:** responde `OK`, mas sem URLs de áudio (exige PO Token/SABR). **`android_music` e `tv_embedded`:** `LOGIN_REQUIRED`/sem streams neste IP.
+- Nesta máquina a faixa rápida acertou 1 de 5 vídeos testados (o resto caiu em "bot check" do YouTube para este IP). Em IP residencial limpo ou com `cookies.txt` a taxa deve ser maior, mas não medi.
+
+**Não feito, de propósito:**
+- **Modularização do `app.py`** (APIRouter): mudança grande e de alto risco; só com a suíte pytest crescendo primeiro. Proponho como sessão própria.
+- **Pool de conexões SQLite:** abrir conexão custa microssegundos perto de qualquer rota de rede; sem ganho medido, não mexi.
+- **Logs estruturados:** há centenas de `print`; trocar tudo é ruído sem benefício imediato. O `/api/health` cobre o diagnóstico.
+- **Migração integral do script legado para pytest:** as 180 verificações dependem de estado compartilhado; ficam sob `test_legacy_smoke.py`. Tudo novo nasce em pytest.
+
 Os 6 `cloudflared` órfãos já existentes **não** são tocados por essa correção (não têm PID file): precisam ser fechados à mão uma vez.
 
 ## Não consegui verificar
