@@ -1484,7 +1484,7 @@ def _run():
           and 'nav button[data-tab="podcasts"]' in css_ux
           and 'nav button[data-tab="radios"]' in css_ux
           and 'html[data-theme="aurora"] header' in css_ux
-          and "border-radius: 20px;" in css_ux)
+          and "--radius-lg: 18px;" in css_ux and "border-radius: var(--radius-lg);" in css_ux)
 
     small_px = [
         f"{i}:{l.strip()}"
@@ -1493,7 +1493,8 @@ def _run():
     ]
     check("Passo 4: sem vidro-sobre-vidro no Aurora, body em rem e 0 fontes < 11px",
           'html[data-theme="aurora"] .modal-ov' in css_ux
-          and "font-size: 0.875rem;" in css_ux
+          and "font-size: var(--fs-md);" in css_ux and "--fs-md: 0.875rem;" in css_ux
+          and "--fs-xs: 0.75rem;" in css_ux          # escala em rem: respeita o tamanho de fonte do navegador
           and len(small_px) == 0)
 
     has_native_confirm = any(

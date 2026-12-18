@@ -1719,7 +1719,7 @@ function applyPlJobUpdate(j, jobId, progId, btnId) {
     const pct = j.total > 0 ? Math.min(100, Math.round(((j.done || 0) / j.total) * 100)) : 0;
     prog.innerHTML = `<span class="pl-live-bar"><span class="pl-live-meter"><i style="width:${pct}%"></i></span>`
       + `<span>Baixando ${j.done || 0}/${j.total || '?'} · ${esc(j.current || j.status || '')}</span> `
-      + `<button type="button" class="btn ghost sm" id="btn-cancel-${esc(jobId)}" style="padding:2px 8px;font-size:11px">Cancelar</button></span>`;
+      + `<button type="button" class="btn ghost sm" id="btn-cancel-${esc(jobId)}" style="padding:2px 8px;font-size:12px">Cancelar</button></span>`;
     const cBtn = document.getElementById(`btn-cancel-${jobId}`);
     if (cBtn) cBtn.onclick = async () => {
       cBtn.disabled = true;
@@ -1984,7 +1984,7 @@ async function renderSettings() {
         <div style="display:flex;align-items:center;gap:12px">
           <div style="width:38px;height:38px;border-radius:50%;background:var(--bg-elevated);border:1px solid var(--border-strong);display:flex;align-items:center;justify-content:center;font-size:15px;font-weight:700;color:var(--txt-pure)" id="set-u-avatar">${CURRENT_USER ? esc(CURRENT_USER.name.charAt(0).toUpperCase()) : 'P'}</div>
           <div>
-            <div style="font-weight:600;font-size:14.5px;color:var(--txt-pure)">${CURRENT_USER ? esc(CURRENT_USER.name) : 'Perfil Local'} ${CURRENT_USER?.is_admin ? '<span style="font-size:11px;padding:2px 7px;border-radius:99px;background:rgba(255,255,255,.08);color:var(--txt-main);font-weight:600;margin-left:6px">Admin</span>' : ''}</div>
+            <div style="font-weight:600;font-size:14px;color:var(--txt-pure)">${CURRENT_USER ? esc(CURRENT_USER.name) : 'Perfil Local'} ${CURRENT_USER?.is_admin ? '<span style="font-size:12px;padding:2px 7px;border-radius:99px;background:rgba(255,255,255,.08);color:var(--txt-main);font-weight:600;margin-left:6px">Admin</span>' : ''}</div>
             <div class="set-sub">Favoritas, histórico e playlists isoladas neste perfil.</div>
           </div>
         </div>
