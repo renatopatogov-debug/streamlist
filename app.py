@@ -908,7 +908,7 @@ def _check_rate_limit(request: Request, bucket: str):
 # ---- Tetos de concorrência (as rotas `def` compartilham ~40 threads do AnyIO) ----
 _EXTRACT_MAX = max(2, int(os.environ.get("STREAM_EXTRACT_MAX", "10") or 10))
 _extract_gate = threading.BoundedSemaphore(_EXTRACT_MAX)               # /api/stream (extração real)
-_resolve_gate = threading.BoundedSemaphore(max(1, _EXTRACT_MAX // 3))  # /api/resolve (pré-aquecimento)
+_resolve_gate = threading.BoundedSemaphore(1)   # /api/resolve: 1 por vez (extrações em paralelo estouram o tempo)
 _radio_gate = threading.BoundedSemaphore(max(2, int(os.environ.get("RADIO_STREAMS_MAX", "8") or 8)))
 
 def _acquire_extract_gate(wait: float = 15.0):
@@ -2295,17 +2295,44 @@ def _extract_one(video_id: str, clients, ejs: bool | None = None) -> dict:
     return {"url": f["url"], "headers": f.get("http_headers") or hdrs, "client": _label(clients),
             "alts": _audio_alts(cands[1:], f["url"])}
 
-# ---------- Faixa rápida: InnerTube direto (android_vr) ----------
-# Medido nesta máquina (out/2026): a chamada direta ao /youtubei/v1/player com o client
-# ANDROID_VR devolve URLs de áudio SEM PO Token em ~1s, contra 9–11s da extração
-# completa do yt-dlp (webpage + player JS + PO Token). Quando o YouTube libera o vídeo
-# (nem sempre: vídeo "bot check"/"para crianças" volta LOGIN_REQUIRED), a faixa começa
-# em ~1s. Se falhar, segue o caminho de sempre, que NÃO muda. Liga/desliga:
-# DIRECT_INNERTUBE=0. A faixa se auto-desliga quando a taxa de acerto cai (IP marcado).
+# ---------- Faixa rápida: InnerTube direto (VISIONOS) ----------
+# Medido nesta máquina (dez/2026): uma chamada a /youtubei/v1/player com o client VISIONOS
+# e um visitorData devolve URLs de áudio em ~0,15s (5 de 5 vídeos; CDN 206), contra 6–9s da
+# extração completa do yt-dlp, que acaba usando ESSE MESMO client depois de baixar a página.
+# Sem visitorData o YouTube responde "bot" (LOGIN_REQUIRED). O android_vr, usado antes aqui,
+# passou a dar 403 no CDN. Se falhar, segue o caminho de sempre. Desliga: DIRECT_INNERTUBE=0.
 DIRECT_INNERTUBE = os.environ.get("DIRECT_INNERTUBE", "1") != "0"
-_VR_VERSION = "1.65.10"
-_VR_UA = (f"com.google.android.apps.youtube.vr.oculus/{_VR_VERSION} "
-          "(Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip")
+def _direct_client_cfg() -> tuple[dict, int]:
+    """Config do client vinda do yt-dlp instalado (atualiza junto com ele); fixa só se sumir."""
+    try:
+        from yt_dlp.extractor.youtube._base import INNERTUBE_CLIENTS
+        c = INNERTUBE_CLIENTS["visionos"]
+        return dict(c["INNERTUBE_CONTEXT"]["client"]), int(c["INNERTUBE_CONTEXT_CLIENT_NAME"])
+    except Exception:
+        return ({"clientName": "VISIONOS", "clientVersion": "1.02", "deviceMake": "Apple",
+                 "deviceModel": "RealityDevice17,1", "osName": "visionOS", "osVersion": "26.5.23O471", "hl": "en",
+                 "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 "
+                              "(KHTML, like Gecko) Version/26.0 Safari/605.1.15"}, 101)
+
+_visitor = {"id": None, "at": 0.0}
+_visitor_lock = threading.Lock()
+
+def _visitor_data(renew: bool = False) -> str | None:
+    """Identificação anônima de visitante (cache de 6h; renovada quando o YouTube recusa)."""
+    with _visitor_lock:
+        age = time.time() - _visitor["at"]
+        if _visitor["id"] and age < 6 * 3600 and not (renew and age > 60):
+            return _visitor["id"]
+        try:
+            r = session.get("https://www.youtube.com/sw.js_data", timeout=(3, 5),
+                            proxies={"https": YT_PROXY} if YT_PROXY else None)
+            m = re.search(r'"(Cg[A-Za-z0-9_%\-=]{20,})"', r.text)
+            if m:
+                _visitor.update(id=m.group(1), at=time.time())
+        except Exception:
+            pass
+        return _visitor["id"]
+
 _direct_hist: collections.deque = collections.deque(maxlen=12)   # True/False dos últimos resultados
 _direct_last_probe = [0.0]
 _direct_lock = threading.Lock()
@@ -2326,30 +2353,32 @@ def _direct_note(ok: bool):
     with _direct_lock:
         _direct_hist.append(bool(ok))
 
-def _extract_direct_vr(video_id: str) -> dict:
-    body = {
-        "context": {"client": {
-            "clientName": "ANDROID_VR", "clientVersion": _VR_VERSION, "deviceMake": "Oculus",
-            "deviceModel": "Quest 3", "androidSdkVersion": 32, "osName": "Android",
-            "osVersion": "12L", "hl": "en", "userAgent": _VR_UA}},
-        "videoId": video_id, "contentCheckOk": True, "racyCheckOk": True,
-    }
+def _extract_direct(video_id: str, renew: bool = False) -> dict:
+    client, client_id = _direct_client_cfg()
+    ua = client.get("userAgent") or UA
+    visitor = _visitor_data(renew)
+    if visitor:
+        client["visitorData"] = visitor
     r = session.post(
-        "https://www.youtube.com/youtubei/v1/player?prettyPrint=false", json=body,
-        headers={"User-Agent": _VR_UA, "X-YouTube-Client-Name": "28", "X-YouTube-Client-Version": _VR_VERSION},
+        "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+        json={"context": {"client": client}, "videoId": video_id, "contentCheckOk": True, "racyCheckOk": True},
+        headers={"User-Agent": ua, "X-YouTube-Client-Name": str(client_id),
+                 "X-YouTube-Client-Version": client.get("clientVersion", ""), "X-Goog-Visitor-Id": visitor or ""},
         timeout=(3, 5), proxies={"https": YT_PROXY} if YT_PROXY else None)
     d = r.json()
     st = (d.get("playabilityStatus") or {}).get("status")
     fmts = [f for f in ((d.get("streamingData") or {}).get("adaptiveFormats") or [])
-            if str(f.get("mimeType", "")).startswith("audio/") and f.get("url")]
+            if str(f.get("mimeType", "")).startswith("audio/") and f.get("url")
+            and (f.get("audioTrack") or {}).get("audioIsDefault", True)     # nada de dublagem
+            and not f.get("isDrc")]
+    if st == "LOGIN_REQUIRED" and not renew:
+        return _extract_direct(video_id, renew=True)        # visitorData velho: tenta 1x com um novo
     if st != "OK" or not fmts:
-        # LOGIN_REQUIRED etc. é decisão do YouTube para ESTE vídeo/IP: não é erro nosso
-        raise RuntimeError(f"direto android_vr: {st or r.status_code}")
+        raise RuntimeError(f"direto: {st or r.status_code}")
     # m4a (aac) toca em qualquer navegador (Safari não toca opus/webm); depois maior bitrate
     fmts.sort(key=lambda f: ("mp4" in str(f.get("mimeType", "")), f.get("bitrate") or 0), reverse=True)
-    best = fmts[0]
-    alts = [f["url"] for f in fmts[1:3]]
-    return {"url": best["url"], "headers": {"User-Agent": _VR_UA}, "client": "direct_vr", "alts": alts}
+    return {"url": fmts[0]["url"], "headers": {"User-Agent": ua}, "client": "direto",
+            "alts": [f["url"] for f in fmts[1:3]]}
 
 def _extract(video_id: str, avoid=(), urgent: bool = False) -> dict:
     avoid = set(avoid)
@@ -2365,11 +2394,11 @@ def _extract(video_id: str, avoid=(), urgent: bool = False) -> dict:
     clients_list = _prefer_last_ok(_ordered_clients(clients_list))
     errors = []
     start = time.time()
-    if "direct_vr" not in avoid and not (urgent and video_id not in _wanted) and _direct_wanted():
+    if "direto" not in avoid and not (urgent and video_id not in _wanted) and _direct_wanted():
         try:
-            data = _extract_direct_vr(video_id)
+            data = _extract_direct(video_id)
             _direct_note(True)
-            print(f"⚡ URL de {video_id} via direct_vr em {time.time() - start:.2f}s")
+            print(f"⚡ URL de {video_id} via faixa rápida em {time.time() - start:.2f}s")
             return data
         except Exception as e:
             _direct_note(False)
@@ -2448,6 +2477,12 @@ def get_stream_data(video_id: str, force: bool = False, avoid=(),
     try:
         data = fut.result()
     except Exception as e:
+        if urgent and not mine:
+            # o clique pegou carona numa tentativa de FUNDO que falhou: tenta de novo, agora como urgente
+            with _inflight_lock:
+                if _inflight.get(key) is fut:
+                    _inflight.pop(key, None)
+            return get_stream_data(video_id, force=force, avoid=avoid, ignore_cooldown=True, urgent=True)
         # cancelamento (troca de música) não é falha do vídeo: não grava cooldown
         if mine and "cancelado" not in str(e):
             with _cache_lock:
@@ -3244,7 +3279,7 @@ def _redact(s: str) -> str:
     """Tira de uma mensagem de erro o que não deve sair do servidor: credenciais de proxy
     (http://usuario:senha@host) e caminhos locais (pasta do app, dados e home)."""
     s = re.sub(r"(://)[^/\s:@]+:[^/\s@]+@", r"\1***:***@", str(s))
-    for pth in {str(BASE), str(DATA), str(Path.home())}:
+    for pth in sorted({str(BASE), str(DATA), str(Path.home())}, key=len, reverse=True):   # o mais específico primeiro
         if pth and len(pth) > 3:
             s = s.replace(pth, "<app>").replace(pth.replace("\\", "/"), "<app>")
     return s
@@ -4034,8 +4069,13 @@ def resolve(video_id: str, request: Request, title: str = "", artist: str = ""):
     _check_rate_limit(request, "resolve")     # balde próprio: o pré-aquecimento por hover não gasta o do play
     if not VID_RE.match(video_id):
         raise HTTPException(400, "video_id inválido")
-    if not _resolve_gate.acquire(blocking=False):
-        return {"url": None, "cached": False}     # servidor cheio: pré-aquecimento é opcional
+    with _wanted_lock:
+        playing_now = bool(_wanted) and video_id not in _wanted
+    if playing_now or not _resolve_gate.acquire(blocking=False):
+        # Alguém está esperando uma música agora: não disputa com ela. Fica na fila
+        # sequencial de pré-cache, que roda quando o servidor desocupar.
+        _enqueue_warm([video_id])
+        return {"url": None, "cached": False}
     try:
         data = get_stream_data(video_id)
     except Exception as e:

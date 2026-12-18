@@ -1,5 +1,5 @@
 // StremMusic Service Worker (PWA Shell Cache)
-const CACHE_NAME = 'stremmusic-shell-v24';
+const CACHE_NAME = 'stremmusic-shell-v25';
 const SHELL_ASSETS = [
   '/',
   '/static/app.css',

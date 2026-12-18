@@ -122,6 +122,10 @@
 | Testes só em script único | pytest: `tests/conftest.py`, `test_engine.py`, `test_net_safety.py` e `test_legacy_smoke.py` (roda o script antigo de 180 verificações num subprocesso). `requirements-dev.txt`, `pytest.ini` | `tests/` |
 | Dependências com `>=` | `constraints.txt` com as versões testadas (yt-dlp fica solto de propósito), usado no Dockerfile e na CI | `constraints.txt` |
 
+**Correção posterior (uso real):** o pré-aquecimento por hover foi **removido**. Somado ao `/api/resolve` e ao pré-cache, ele disparava várias extrações ao mesmo tempo e elas estouravam o tempo (502). Agora o `/api/resolve` roda 1 por vez e cede a vez ao play.
+
+**Atualização (medição posterior):** a faixa rápida passou a usar o client `VISIONOS` com `visitorData`: URL em ~0,15 s (5 de 5 vídeos). O `android_vr` passou a dar 403 no CDN e saiu. Os números de `android_vr` abaixo são históricos.
+
 **Rotas alternativas investigadas (e por que não entraram):**
 - **Piped:** a instância pública e a lista oficial estavam fora do ar nos testes.
 - **Invidious:** de 6 instâncias listadas, só 1 respondeu (e sem API habilitada). Além de instável, mandaria o ID de cada faixa para um terceiro e serviria o áudio por ele. Não vale como padrão.

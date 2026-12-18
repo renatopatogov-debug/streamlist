@@ -2550,7 +2550,7 @@ async function play(t) {
       if (token !== playToken) return;
       setBusy(false);
       console.error('Erro ao reproduzir:', e);
-      toast('Toque na página para liberar o áudio.');
+      if (e?.name === 'NotAllowedError') { showStopped(); toast('Toque na página para liberar o áudio.'); }
     });
     if (!t.local && !isLive) {
       fetch(`/api/history/${t.videoId}?title=${encodeURIComponent(t.title || '')}&artist=${encodeURIComponent(t.artist || '')}&thumbnail=${encodeURIComponent(t.thumbnail || '')}`, { method: 'POST' }).catch(() => {});
@@ -2593,14 +2593,24 @@ async function play(t) {
   }, 1400);
 }
 
+function showStopped() {
+  $('#play-i').innerHTML = ICON.play.d;
+  $('#play-btn')?.setAttribute('aria-label', 'Reproduzir');
+  document.body.classList.remove('is-playing');
+  if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'paused';
+  const t = queue[qIndex]; if (t?.title) document.title = `⏸ ${t.title} · ${t.artist || 'StremMusic'}`;
+}
+
 onDeck('error', () => {
   if (!currentId || !audio.src.includes(currentId)) { setBusy(false); return; }
   const token = playToken;
   if (streamTries >= 1) {
     setBusy(false);
-    toast('Não foi possível tocar agora — tente novamente em alguns segundos.');
+    showStopped();                 // o erro não dispara 'pause': sem isto ficava "tocando" sem som
+    toast('Não foi possível tocar esta música agora. Aperte ▶ para tentar de novo.');
     return;
   }
+  setBusy(true);
   streamTries++;
   setTimeout(() => {
     if (token !== playToken || !currentId) return;
@@ -2728,6 +2738,7 @@ $('#play-btn').onclick = () => {
   initAudioGraph();
   resumeAudioCtx();
   if (!audio.src) { if (queue[qIndex]) play(queue[qIndex]); return; }
+  if (audio.error && queue[qIndex]) { play(queue[qIndex]); return; }
   if (audio.paused) { setDeckFade(audio, 1); audio.play().catch(() => {}); }
   else { cancelCrossfade(); audio.pause(); }
 };
@@ -3382,30 +3393,3 @@ async function bootApp() {
 }
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bootApp);
 else setTimeout(bootApp, 0);
-
-// ---- Pré-aquecimento por intenção: o mouse parou ~200ms numa faixa => já resolve a URL ----
-// A extração leva de 1s (faixa rápida) a ~10s; começar no hover tira esse tempo do clique.
-// O servidor limita a concorrência (/api/resolve nunca espera nem estoura o pool) e o
-// Set evita repetir a mesma faixa.
-(() => {
-  const warmed = new Set();
-  let timer = null, pending = null;
-  const ID = /^[A-Za-z0-9_-]{11}$/;
-  document.addEventListener('pointerover', (e) => {
-    if (e.pointerType && e.pointerType !== 'mouse') return;
-    const row = e.target.closest?.('.track[data-id]');
-    if (!row || row === pending) return;
-    pending = row;
-    clearTimeout(timer);
-    timer = setTimeout(() => {
-      const id = row.dataset.id;
-      if (!ID.test(id) || warmed.has(id) || !navigator.onLine) return;
-      if (warmed.size > 200) warmed.clear();
-      warmed.add(id);
-      fetch(`/api/resolve/${id}`).catch(() => {});
-    }, 200);
-  }, { passive: true });
-  document.addEventListener('pointerout', (e) => {
-    if (pending && !pending.contains(e.relatedTarget)) { clearTimeout(timer); pending = null; }
-  }, { passive: true });
-})();

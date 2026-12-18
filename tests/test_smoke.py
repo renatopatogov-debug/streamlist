@@ -1098,6 +1098,11 @@ def _run():
         u_other = db.execute("SELECT id, token FROM users WHERE name = ?", ("Outro Perfil WS",)).fetchone()
     try:
         other_client = TestClient(A.app, client=("192.168.1.88", 54321))
+        # Um ÚNICO event loop para os três sockets, como em produção. Sem isto cada
+        # websocket_connect cria o seu, o _ws_emit_job envia de um loop para outro e o
+        # receive_json às vezes fica esperando para sempre (travava a suíte de vez em quando).
+        tc.__enter__()
+        other_client.portal = tc.portal
         with tc.websocket_connect("/ws") as ws_pc, \
              tc.websocket_connect("/ws") as ws_cel, \
              other_client.websocket_connect(f"/ws?sk={u_other['token']}") as ws_other:
@@ -1188,6 +1193,8 @@ def _run():
           and 'id="remote-modal"' in idx_html2
           and "initWsRemote" in app_js2
           and "url.pathname.startsWith('/ws')" in sw_js2)
+    other_client.portal = None
+    tc.__exit__(None, None, None)
 
     print("\n18) modularização segura do backend e frontend (pacote 3)")
     import lyrics_service
